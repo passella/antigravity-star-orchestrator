@@ -101,6 +101,41 @@ def is_agent_registered_in_core(core_content: str, agent_name: str) -> bool:
     )
 
 
+DIRECTORY_TSV_HEADER = "domain\tkind\tpath\textends\tl2_topics\tsummary"
+DIRECTORY_TSV_KINDS = frozenset({"global", "specialist", "project"})
+
+
+def parse_directory_tsv(tsv_content: str) -> tuple[list[list[str]], list[str]]:
+    lines = tsv_content.splitlines()
+    if not lines or lines[0] != DIRECTORY_TSV_HEADER:
+        return [], ["invalid header"]
+    rows: list[list[str]] = []
+    errors: list[str] = []
+    for lineno, line in enumerate(lines[1:], start=2):
+        if not line.strip():
+            continue
+        cells = line.split("\t")
+        if len(cells) != 6:
+            errors.append(f"line {lineno}: {len(cells)} columns")
+            continue
+        if cells[1] not in DIRECTORY_TSV_KINDS:
+            errors.append(f"line {lineno}: invalid kind {cells[1]!r}")
+        elif cells[1] == "specialist" and not Path(cells[2]).expanduser().is_file():
+            errors.append(f"line {lineno}: specialist path not found {cells[2]!r}")
+        rows.append(cells)
+    return rows, errors
+
+
+def is_agent_registered_in_directory(rows: list[list[str]], agent_name: str) -> bool:
+    clean_name = agent_name.removeprefix("agent-")
+    for cells in rows:
+        if cells[0] in (clean_name, agent_name):
+            return True
+        if cells[2] not in ("", "-") and Path(cells[2]).expanduser().parent.name == agent_name:
+            return True
+    return False
+
+
 class TestCatalogParityHelpersUnit(unittest.TestCase):
 
     def setUp(self):
@@ -191,6 +226,35 @@ class TestCatalogParityHelpersUnit(unittest.TestCase):
         self.assertTrue(is_agent_registered_in_core("- **`agent-qa`**: desc\n", "agent-qa"))
         self.assertTrue(is_agent_registered_in_core("- (`~/.gemini/agents/agent-qa/AGENT.md`)\n", "agent-qa"))
 
+    def test_parse_directory_tsv_schema_and_registration(self):
+        agent_md = Path(self.test_dir) / "agent-qa" / "AGENT.md"
+        agent_md.parent.mkdir(parents=True)
+        agent_md.write_text("# qa\n", encoding="utf-8")
+        self.assertEqual(parse_directory_tsv(""), ([], ["invalid header"]))
+        self.assertEqual(parse_directory_tsv("domain\tkind\n"), ([], ["invalid header"]))
+        content = (
+            f"{DIRECTORY_TSV_HEADER}\n"
+            "global\tglobal\t-\t-\t-\tGlobal\n"
+            f"qa\tspecialist\t{agent_md}\tdev-base\tt1\tQA\n"
+            "\n"
+            "proj:x\tproject\t-\t-\tt\tX\n"
+        )
+        rows, errors = parse_directory_tsv(content)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(is_agent_registered_in_directory(rows, "agent-qa"))
+        self.assertFalse(is_agent_registered_in_directory(rows, "agent-rust"))
+        path_only = [["other-name", "specialist", str(agent_md), "-", "-", "-"]]
+        self.assertTrue(is_agent_registered_in_directory(path_only, "agent-qa"))
+        bad = (
+            f"{DIRECTORY_TSV_HEADER}\n"
+            "a\tspecialist\t~/nope/agent-a/AGENT.md\t-\t-\t-\n"
+            "b\tweird\t-\t-\t-\t-\n"
+            "c\tproject\t-\t-\n"
+        )
+        _, bad_errors = parse_directory_tsv(bad)
+        self.assertEqual(len(bad_errors), 3)
+
 
 class TestRepositoryCatalogParity(unittest.TestCase):
 
@@ -198,6 +262,7 @@ class TestRepositoryCatalogParity(unittest.TestCase):
         self.agents_dir = REPO_ROOT / "agents"
         self.readme_path, self.readme_from_env = resolve_readme_path()
         self.core_path = REPO_ROOT / "memory" / "CORE.md"
+        self.directory_tsv_path = self.agents_dir / "DIRECTORY.tsv"
         self.dev_base_path = self.agents_dir / "agent-dev-base" / "AGENT.md"
         self.discovered = discover_agents(self.agents_dir)
 
@@ -244,12 +309,24 @@ class TestRepositoryCatalogParity(unittest.TestCase):
             )
             self.assertEqual(case._require_readme_content(), "# Override\n")
 
-    def test_agents_registered_in_core_when_present(self):
+    def test_directory_tsv_schema_when_present(self):
+        if not self.directory_tsv_path.is_file():
+            self.skipTest("DIRECTORY.tsv absent in clean CI environment")
+        rows, errors = parse_directory_tsv(read_text(self.directory_tsv_path))
+        self.assertEqual(errors, [], f"DIRECTORY.tsv schema errors: {errors}")
+        self.assertTrue(any(cells[0] == "global" and cells[1] == "global" for cells in rows))
+
+    def test_agents_registered_in_directory_when_present(self):
+        if self.directory_tsv_path.is_file():
+            rows, _ = parse_directory_tsv(read_text(self.directory_tsv_path))
+            missing = [name for name, _ in self.discovered if not is_agent_registered_in_directory(rows, name)]
+            self.assertEqual(missing, [], f"Agents missing in DIRECTORY.tsv: {missing}")
+            return
         if not self.core_path.is_file():
-            self.skipTest("CORE.md absent in clean CI environment")
+            self.skipTest("DIRECTORY.tsv and CORE.md absent in clean CI environment")
         core_content = read_text(self.core_path)
         missing = [name for name, _ in self.discovered if not is_agent_registered_in_core(core_content, name)]
-        self.assertEqual(missing, [], f"Agents missing in CORE.md: {missing}")
+        self.assertEqual(missing, [], f"Agents missing in CORE.md (fallback): {missing}")
 
     def test_agents_listed_in_readme_section_8_1(self):
         section_8_1 = extract_readme_section_8_1(self._require_readme_content())

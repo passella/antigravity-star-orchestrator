@@ -10,6 +10,7 @@ import sqlite3
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Callable, Iterator, Protocol, Sequence
 
 try:
@@ -37,27 +38,38 @@ DEFAULT_CORE_TEMPLATE = r"""# 🧠 Antigravity Tier-1 Core Memory (`CORE.md` —
 - **Invariantes Operacionais:**
   1. **Lei Zero (Zero Assumptions):** NUNCA assumir decisões de negócio, arquitetura, contratos ou escopo. Delegar ao usuário com opções e recomendação técnica clara.
   2. **Git Seguro:** Proibição absoluta de `git commit` ou `git push` sem autorização prévia e expressa do usuário no turno.
-  3. **Topologia Estrela + DAG Fan-Out, Auto-Failover de Cota & Zero Project I/O:** Decomposição atômica máxima, disparo paralelo, Auto-Model Routing (`flash_lite`, `flash`, `pro`, `inherit`) com failover automático entre tiers/famílias de cota separada em caso de `429 RESOURCE_EXHAUSTED` (retomando a tarefa sem interromper o fluxo) e Zero Project I/O no `orchestrator` (apenas `CORE.md` permitido; todo *Discovery* delegado a `flash_lite`).
-  4. **Single-Writer & M2M Telegráfico:** Zero ruído entre máquinas; apenas o `orchestrator` edita `CORE.md` no Fan-In (sincronia 1:1 obrigatória com `CORE.template.md`). Subagentes gravam em L2 (`mem`) e reportam deltas.
+  3. **Topologia Estrela + DAG Fan-Out, Escalonamento Adaptativo & Zero Project I/O:** Decomposição atômica máxima, disparo paralelo (`invoke_subagent`, `run_workflow` para fan-out massivo/pipelines, recomendação proativa de `/swarm` quando colaborativo), Auto-Model Routing (`flash_lite`, `flash`, `pro`, `inherit`) com failover automático cross-family em `429 RESOURCE_EXHAUSTED` e Zero Project I/O no `orchestrator` (apenas `CORE.md`/`CORE.template.md`, e `/tmp/agy-handoffs/` somente em Lei Zero ou pedido explícito do usuário; todo *Discovery* delegado a `flash_lite`).
+  4. **Single-Writer & M2M Claim-Check (`<= 500` chars):** Payloads `NEED`/`RESULT` > 500 chars ou com relatórios/evidências gravam 100% em `/tmp/agy-handoffs/` e trafegam apenas envelope `<= 500` chars + `PAYLOAD_FILE` (orquestrador nunca lê handoffs entre subagentes). Apenas o `orchestrator` edita `CORE.md` no Fan-In (sincronia 1:1 obrigatória com `CORE.template.md`); subagentes gravam em L2 (`mem`) e reportam deltas.
   5. **Evolução Contínua de Especialistas (Revisão de Fim de Conversa):** Ao final de toda conversa/entrega, analisar todo o contexto para avaliar se compensa criar novos agentes especialistas (mesmo sem fallback) e sugerir estruturadamente os recomendados ao usuário.
-  6. **Anti-Amnésia & Persistência Integral:** Proibido truncar saídas longas no chat; dump físico obrigatório para saídas volumosas.
+  6. **Anti-Amnésia & Persistência Integral:** Proibido truncar saídas longas no chat; dump físico obrigatório em `/tmp/agy-handoffs/` (ou `/tmp/` para mensagens de commit/PR) para saídas volumosas e relatórios técnicos.
   7. **Auto-Persistência & Portabilidade Host-Agnostic:** Toda correção ou preferência informada pelo usuário deve ser persistida AUTOMÁTICA e IMEDIATAMENTE no L2 (`mem`) e nos `AGENT.md`/regras; artefatos estáticos são 100% agnósticos de distro/host/caminhos locais.
   8. **Pipeline Universal de Qualidade (`dev <-> qa / appsec / ci-cd`):** Toda alteração feita por agente de dev (`agent-dev-base`, exceto `qa`/`appsec`/`ci-cd`) DEVE encerrar emitindo `STATUS: NEED` (`target_domain: ["qa", "appsec", "ci-cd"]`); sempre que `agent-qa`, `agent-appsec` ou `agent-ci-cd` encontrar qualquer achado/falha/vulnerabilidade/warning de CI, DEVE emitir `STATUS: NEED` (`target_domain: "<dev-stack>"` ou `"ci-cd"`) para o agente dev adequado corrigir o código, repetindo até todos os três (`qa`, `appsec` e `ci-cd`) aprovarem com `STATUS: COMPLETED` (dispensado apenas em consultas read-only, commits ou ajustes textuais triviais sem código).
-  9. **Controle Obrigatório de Versionamento SemVer (`MAJOR.MINOR.PATCH`):** Em qualquer projeto, toda alteração funcional/fix/breaking DEVE atualizar automaticamente o manifesto SSOT (+ lockfile e `--version` ligado ao manifesto) e informar a tag `vX.Y.Z` sugerida (sem `git commit`/`tag`/`push` autônomo); pipelines de release adotam por padrão trigger por tag SemVer + paridade com manifesto (`global/semver-versioning-ownership`).
+  9. **Controle Obrigatório de Versionamento SemVer (`MAJOR.MINOR.PATCH`):** Em qualquer projeto, toda alteração funcional/fix/breaking DEVE atualizar automaticamente o manifesto SSOT (+ lockfile e `--version` ligado ao manifesto) e informar a tag `vX.Y.Z` sugerida (sem `git commit`/`tag`/`push` autônomo); pipelines de release adotam por padrão trigger automático no push da branch principal + tag SemVer com paridade ao manifesto (`global/semver-versioning-ownership`).
   10. **Sincronia Obrigatória de Documentação (Doc-Sync Gate):** SEMPRE que houver alteração de código em qualquer projeto, o agente de dev DEVE verificar se as documentações (`README.md` + traduções i18n `README.{en,es,zh-CN}.md`, `docs/`, `CHANGELOG.md`, guias/schemas) precisam ser atualizadas e aplicá-las no mesmo turno antes do handoff para `qa`/`appsec` (auditado por `agent-qa`).
 
 ## 🗺️ 2. Ambiente Ativo & Caminhos-Chave
 - **Workspace Padrão:** {{DEFAULT_WORKSPACE}}
 - **Constituição & Agentes:** `~/.gemini/GEMINI.md` | `~/.gemini/agents/{COMMON_INSTRUCTIONS.md,*/AGENT.md}`
 - **Motor Cognitivo L2:** `~/.gemini/memory/archival.db` (CLI: `~/.gemini/memory/mem` — Schema v3)
+- **Biblioteca de Scripts Reutilizáveis:** `~/.gemini/scripts/` (Índice O(1): `~/.gemini/scripts/INDEX.tsv` | CLI: `~/.gemini/scripts/scripts-idx`)
 
 ## 🧭 3. Semantic Directory (Ponteiros L2 & Plugins Especialistas)
 > *Consulte L2 (`~/.gemini/memory/mem search "<termo>" [--ns <dominio>]`) apenas quando a subtarefa envolver os tópicos abaixo:*
 - **`global`**: Arquitetura, invariantes do ecossistema e decisões globais no L2 (`archival.db`).
+- **Catálogo de especialistas & projetos:** ~/.gemini/agents/DIRECTORY.tsv (lido apenas pelo orchestrator).
 """
 
-DOMAIN_NAMESPACE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
-PROJECT_NAMESPACE_PATTERN = re.compile(r"^proj:[a-zA-Z0-9._-]+$")
+DIRECTORY_TSV_FILENAME = "DIRECTORY.tsv"
+DIRECTORY_TSV_COLUMNS = ("domain", "kind", "path", "extends", "l2_topics", "summary")
+DIRECTORY_TSV_KINDS = frozenset({"global", "specialist", "project"})
+DIRECTORY_POINTER_PREFIX = "- **Catálogo de especialistas"
+DIRECTORY_TSV_DISALLOWED_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]")
+TSV_CELL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+TSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
+AGENT_MD_HEADER_READ_BYTES = 4096
+
+DOMAIN_NAMESPACE_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
+PROJECT_NAMESPACE_PATTERN = re.compile(r"\Aproj:[a-zA-Z0-9._-]+\Z")
 CAMEL_CASE_SPLIT = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 ERROR_STOPWORDS = frozenset({
@@ -225,9 +237,19 @@ class DomainPolicy:
         errors: list[str] = []
         tpl_lines = template_content.splitlines()
         def_lines = default_template.splitlines()
-        if len(tpl_lines) != len(def_lines):
+
+        def _is_optional(line: str) -> bool:
+            return (
+                line.startswith("<!-- Especialistas:")
+                or line.startswith("<!-- Projetos:")
+                or line.strip().startswith(DIRECTORY_POINTER_PREFIX)
+            )
+
+        tpl_cmp = [line for line in tpl_lines if not line.strip().startswith(DIRECTORY_POINTER_PREFIX)]
+        def_cmp = [line for line in def_lines if not line.strip().startswith(DIRECTORY_POINTER_PREFIX)]
+        if len(tpl_cmp) != len(def_cmp):
             errors.append(f"Line count mismatch between CORE.template.md ({len(tpl_lines)}) and DEFAULT_CORE_TEMPLATE ({len(def_lines)})")
-        if template_content.strip() != default_template.strip():
+        if "\n".join(tpl_cmp).strip() != "\n".join(def_cmp).strip():
             errors.append("Content mismatch between CORE.template.md and DEFAULT_CORE_TEMPLATE")
         tpl_headers = [line.strip() for line in tpl_lines if line.startswith("## ")]
         def_headers = [line.strip() for line in def_lines if line.startswith("## ")]
@@ -260,16 +282,12 @@ class DomainPolicy:
                     continue
                 if line.startswith("<!-- Especialistas:") or line.startswith("<!-- Projetos:"):
                     continue
+                if stripped.startswith(DIRECTORY_POINTER_PREFIX):
+                    continue
             core_base_lines.append(line)
 
-        tpl_base_lines = [
-            line for line in tpl_lines
-            if not line.startswith("<!-- Especialistas:") and not line.startswith("<!-- Projetos:")
-        ]
-        def_base_lines = [
-            line for line in def_lines
-            if not line.startswith("<!-- Especialistas:") and not line.startswith("<!-- Projetos:")
-        ]
+        tpl_base_lines = [line for line in tpl_lines if not _is_optional(line)]
+        def_base_lines = [line for line in def_lines if not _is_optional(line)]
         if len(core_base_lines) != len(tpl_base_lines):
             errors.append(f"Line count mismatch between base CORE.md ({len(core_base_lines)}) and CORE.template.md ({len(tpl_base_lines)})")
         if len(core_base_lines) != len(def_base_lines):
@@ -277,9 +295,159 @@ class DomainPolicy:
         return (len(errors) == 0, errors)
 
     @staticmethod
+    def resolve_directory_tsv_path(agents_dir: str) -> tuple[str | None, str | None]:
+        tsv_path = os.path.join(agents_dir, DIRECTORY_TSV_FILENAME)
+        if not os.path.lexists(tsv_path):
+            return (None, None)
+        if os.path.islink(tsv_path):
+            return (None, f"{DIRECTORY_TSV_FILENAME} must not be a symlink: '{tsv_path}'")
+        real_agents_dir = os.path.realpath(agents_dir)
+        real_tsv_path = os.path.realpath(tsv_path)
+        try:
+            common = os.path.commonpath([real_agents_dir, real_tsv_path])
+        except ValueError:
+            return (None, f"{DIRECTORY_TSV_FILENAME} escapes agents directory: '{tsv_path}'")
+        if common != real_agents_dir or not os.path.isfile(real_tsv_path):
+            return (None, f"{DIRECTORY_TSV_FILENAME} is not a regular file inside agents directory: '{tsv_path}'")
+        return (real_tsv_path, None)
+
+    @staticmethod
+    def resolve_specialist_agent_path(raw_path: str, agents_dir: str | None = None) -> tuple[str | None, str | None]:
+        if not raw_path or raw_path == "-":
+            return (None, f"path not found: '{raw_path}'")
+        if "\x00" in raw_path:
+            return (None, f"null byte in path: '{raw_path}'")
+        if raw_path.startswith("~") and not raw_path.startswith("~/"):
+            return (None, f"tilde user expansion disallowed: '{raw_path}'")
+        if ".." in PurePosixPath(raw_path).parts or ".." in PureWindowsPath(raw_path).parts:
+            return (None, f"path traversal disallowed: '{raw_path}'")
+        expanded = os.path.expanduser(raw_path)
+        if os.path.basename(expanded) != "AGENT.md":
+            return (None, f"specialist path must target AGENT.md: '{raw_path}'")
+        if os.path.islink(expanded) or os.path.islink(os.path.dirname(expanded)):
+            return (None, f"symlink disallowed: '{raw_path}'")
+        base_dir = agents_dir if agents_dir is not None else os.path.expanduser("~/.gemini/agents")
+        real_base = os.path.realpath(base_dir)
+        real_target = os.path.realpath(expanded)
+        try:
+            common = os.path.commonpath([real_base, real_target])
+        except ValueError:
+            return (None, f"path escapes agents directory: '{raw_path}'")
+        if common != real_base or real_target == real_base:
+            return (None, f"path escapes agents directory: '{raw_path}'")
+        if not os.path.isfile(real_target):
+            return (None, f"path not found: '{raw_path}'")
+        return (real_target, None)
+
+    @staticmethod
+    def validate_directory_tsv(tsv_content: str, agents_dir: str | None = None) -> tuple[list[dict[str, str]], list[str]]:
+        rows: list[dict[str, str]] = []
+        errors: list[str] = []
+        lines = tsv_content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        expected_header = "\t".join(DIRECTORY_TSV_COLUMNS)
+        if not lines or DIRECTORY_TSV_DISALLOWED_CONTROL_RE.search(lines[0]) or lines[0] != expected_header:
+            errors.append(f"DIRECTORY.tsv header must be exactly '{expected_header.replace(chr(9), '<TAB>')}'")
+            return (rows, errors)
+        seen: set[str] = set()
+        for lineno, line in enumerate(lines[1:], start=2):
+            if DIRECTORY_TSV_DISALLOWED_CONTROL_RE.search(line):
+                errors.append(f"DIRECTORY.tsv line {lineno}: disallowed control or Unicode line-break character")
+                continue
+            if not line.strip():
+                continue
+            cells = line.split("\t")
+            if len(cells) != len(DIRECTORY_TSV_COLUMNS):
+                errors.append(f"DIRECTORY.tsv line {lineno}: expected {len(DIRECTORY_TSV_COLUMNS)} tab-separated columns, got {len(cells)}")
+                continue
+            row = dict(zip(DIRECTORY_TSV_COLUMNS, cells))
+            domain = row["domain"].strip()
+            kind = row["kind"].strip()
+            if not domain:
+                errors.append(f"DIRECTORY.tsv line {lineno}: empty domain")
+            elif domain in seen:
+                errors.append(f"DIRECTORY.tsv line {lineno}: duplicate domain '{domain}'")
+            seen.add(domain)
+            if kind not in DIRECTORY_TSV_KINDS:
+                errors.append(f"DIRECTORY.tsv line {lineno}: invalid kind '{kind}' (expected one of {sorted(DIRECTORY_TSV_KINDS)})")
+            elif kind == "specialist":
+                if domain and not DOMAIN_NAMESPACE_PATTERN.match(domain):
+                    errors.append(f"DIRECTORY.tsv line {lineno}: invalid specialist domain '{domain}'")
+                raw_path = row["path"].strip()
+                _, path_err = DomainPolicy.resolve_specialist_agent_path(raw_path, agents_dir=agents_dir)
+                if path_err:
+                    errors.append(f"DIRECTORY.tsv line {lineno}: specialist '{domain}' {path_err}")
+            elif kind == "global":
+                if domain and domain != "global":
+                    errors.append(f"DIRECTORY.tsv line {lineno}: global row must have domain 'global', got '{domain}'")
+                raw_path = row["path"].strip()
+                if raw_path != "-":
+                    errors.append(f"DIRECTORY.tsv line {lineno}: non-specialist '{domain}' (global) must use '-' as path, got '{raw_path}'")
+            elif kind == "project":
+                if domain and not PROJECT_NAMESPACE_PATTERN.match(domain):
+                    errors.append(f"DIRECTORY.tsv line {lineno}: invalid project domain '{domain}'")
+                raw_path = row["path"].strip()
+                if raw_path != "-":
+                    errors.append(f"DIRECTORY.tsv line {lineno}: non-specialist '{domain}' (project) must use '-' as path, got '{raw_path}'")
+            rows.append(row)
+        return (rows, errors)
+
+    @staticmethod
+    def directory_registered_names(rows: Sequence[dict[str, str]]) -> set[str]:
+        names: set[str] = set()
+        for row in rows:
+            domain = row.get("domain", "").strip()
+            if domain:
+                names.add(domain)
+            if row.get("kind", "").strip() == "specialist":
+                raw_path = row.get("path", "").strip()
+                if raw_path and raw_path != "-":
+                    parent = os.path.basename(os.path.dirname(os.path.normpath(os.path.expanduser(raw_path))))
+                    if parent:
+                        names.add(parent)
+        return names
+
+    @staticmethod
+    def tsv_cell(value: str) -> str:
+        cleaned = TSV_CELL_CONTROL_RE.sub(" ", value).strip() or "-"
+        if cleaned != "-" and cleaned[0] in TSV_FORMULA_PREFIXES:
+            return f"'{cleaned}"
+        return cleaned
+
+    @staticmethod
+    def make_directory_tsv_row(namespace: str, items: Sequence[tuple[str, str]], agents_dir: str | None = None) -> str:
+        DomainPolicy.validate_namespace(namespace)
+        if namespace == "global":
+            kind, path, extends = "global", "-", "-"
+        elif namespace.startswith("proj:"):
+            kind, path, extends = "project", "-", "-"
+        else:
+            kind = "specialist"
+            agent_prefix = "agent-"
+            path = f"~/.gemini/agents/{agent_prefix}{namespace}/AGENT.md"
+            extends = "-"
+            safe_agent_path, _ = DomainPolicy.resolve_specialist_agent_path(path, agents_dir=agents_dir)
+            if safe_agent_path is not None:
+                with open(safe_agent_path, "r", encoding="utf-8") as f:
+                    if re.search(r"(?m)^>.*EXTENDS.*agent-dev-base", f.read(AGENT_MD_HEADER_READ_BYTES)):
+                        extends = "dev-base"
+        topics_list = [DomainPolicy.tsv_cell(topic) for topic, _ in items]
+        topics = DomainPolicy.tsv_cell(",".join(topics_list)) if topics_list else "-"
+        summary_list = [DomainPolicy.tsv_cell(summ) for _, summ in items]
+        summary = DomainPolicy.tsv_cell("; ".join(summary_list)) if summary_list else "-"
+        return "\t".join([namespace, kind, path, extends, topics, summary])
+
+    @staticmethod
     def check_agents_registered(core_content: str, agents_dir: str) -> tuple[list[str], list[str]]:
         if not os.path.isdir(agents_dir):
             return ([], [])
+        safe_tsv, tsv_err = DomainPolicy.resolve_directory_tsv_path(agents_dir)
+        directory_names: set[str] | None = None
+        if tsv_err:
+            directory_names = set()
+        elif safe_tsv is not None:
+            with open(safe_tsv, "r", encoding="utf-8") as f:
+                rows, _ = DomainPolicy.validate_directory_tsv(f.read(), agents_dir=agents_dir)
+            directory_names = DomainPolicy.directory_registered_names(rows)
         missing: list[str] = []
         present: list[str] = []
         for item in sorted(os.listdir(agents_dir)):
@@ -288,10 +456,14 @@ class DomainPolicy:
                 if item == "agent-" + "dev-base":
                     continue
                 clean_name = item.removeprefix("agent-")
-                pattern1 = f"agents/{item}/AGENT.md"
-                pattern2 = f"**`{clean_name}`**"
-                pattern3 = f"**`{item}`**"
-                if pattern1 in core_content or pattern2 in core_content or pattern3 in core_content:
+                if directory_names is not None:
+                    registered = clean_name in directory_names or item in directory_names
+                else:
+                    pattern1 = f"agents/{item}/AGENT.md"
+                    pattern2 = f"**`{clean_name}`**"
+                    pattern3 = f"**`{item}`**"
+                    registered = pattern1 in core_content or pattern2 in core_content or pattern3 in core_content
+                if registered:
                     present.append(item)
                 else:
                     missing.append(item)
@@ -1855,7 +2027,7 @@ class MemoryEngineController:
                 "global",
                 "invariant",
                 "proactive-specialist-suggestion",
-                "Invariante Obrigatória de Sugestão Proativa de Especialista: SEMPRE (sem exceção) que o orchestrator receber uma tarefa ou assunto para o qual não exista um subagente especialista registrado no Semantic Directory de CORE.md (recorrendo ao fallback generalista), o orchestrator DEVE obrigatoriamente sugerir ao usuário na própria resposta a criação do especialista dedicado (<domain>), especificando nome, escopo, invariantes e namespace L2.",
+                "Invariante Obrigatória de Sugestão Proativa de Especialista: SEMPRE (sem exceção) que o orchestrator receber uma tarefa ou assunto para o qual não exista um subagente especialista registrado em ~/.gemini/agents/DIRECTORY.tsv (recorrendo ao fallback generalista), o orchestrator DEVE obrigatoriamente sugerir ao usuário na própria resposta a criação do especialista dedicado (<domain>), especificando nome, escopo, invariantes e namespace L2.",
                 "orchestrator,specialist,plugin-registry,fallback,invariant,proactive",
             ),
             (
@@ -2205,11 +2377,10 @@ class MemoryEngineController:
         for r in records:
             grouped.setdefault(r.namespace, []).append((r.topic, DomainPolicy.make_summary(r.content, r.tags)))
 
-        print("=== Semantic Directory Snippet (Ready for CORE.md) ===")
+        print(f"=== DIRECTORY.tsv Rows (Ready to append/merge into ~/.gemini/agents/{DIRECTORY_TSV_FILENAME}; existing domain => merge l2_topics) ===")
+        print("\t".join(DIRECTORY_TSV_COLUMNS))
         for ns, items in grouped.items():
-            formatted_items = ", ".join([f"`{topic}` ({summ})" for topic, summ in items])
-            ns_label = f"`{ns}` / `orchestrator`" if ns == "global" else f"`{ns}`"
-            print(f"- **{ns_label}:** Tópicos indexados em L2: {formatted_items}")
+            print(DomainPolicy.make_directory_tsv_row(ns, items))
 
     def cmd_link(self, args: argparse.Namespace) -> None:
         if ":" not in args.source:
@@ -2406,6 +2577,7 @@ class MemoryEngineController:
                 errors.extend(parity_errors)
 
         missing_agents: list[str] = []
+        directory_tsv_path: str | None = None
         skip_agents = getattr(args, "skip_agents_check", False)
         if not skip_agents:
             agents_dir = getattr(args, "agents_dir", None)
@@ -2419,10 +2591,23 @@ class MemoryEngineController:
                         agents_dir = os.path.abspath(c)
                         break
             if agents_dir and os.path.isdir(agents_dir):
+                safe_tsv, tsv_err = DomainPolicy.resolve_directory_tsv_path(agents_dir)
+                if tsv_err:
+                    errors.append(tsv_err)
+                    directory_tsv_path = None
+                    registry_label = DIRECTORY_TSV_FILENAME
+                elif safe_tsv is not None:
+                    directory_tsv_path = safe_tsv
+                    with open(safe_tsv, "r", encoding="utf-8") as f:
+                        _, directory_errors = DomainPolicy.validate_directory_tsv(f.read(), agents_dir=agents_dir)
+                    errors.extend(directory_errors)
+                    registry_label = DIRECTORY_TSV_FILENAME
+                else:
+                    directory_tsv_path = None
+                    registry_label = "CORE.md Semantic Directory (fallback: DIRECTORY.tsv absent)"
                 missing_agents, _ = DomainPolicy.check_agents_registered(content, agents_dir)
-                if missing_agents:
-                    for a in missing_agents:
-                        errors.append(f"Missing agent in CORE.md Semantic Directory: {a}")
+                for a in missing_agents:
+                    errors.append(f"Missing agent in {registry_label}: {a}")
 
         db_ok = True
         db_err = "ok"
@@ -2451,6 +2636,7 @@ class MemoryEngineController:
                 "structural_parity": structural_parity_ok,
                 "structural_parity_errors": parity_errors,
                 "missing_agents": missing_agents,
+                "directory_tsv": directory_tsv_path,
                 "db_integrity": db_ok,
                 "errors": errors,
                 "pending_tasks": [
@@ -2475,6 +2661,7 @@ class MemoryEngineController:
         print(f"Path: {self._core_path}")
         print(f"Structural Parity: {'OK' if structural_parity_ok else 'FAILED'}")
         print(f"Agents Registered: {'OK' if not missing_agents else 'FAILED (' + ', '.join(missing_agents) + ')'}")
+        print(f"Agents Registry: {directory_tsv_path or 'CORE.md (fallback)'}")
         print(f"DB & FTS5 Integrity: {'OK' if db_ok else 'FAILED (' + db_err + ')'}")
         print("\n=== Pending Prospective Tasks ===")
         if not due_tasks:
@@ -2572,11 +2759,11 @@ class MemoryEngineController:
         print(f"Historical Versions: {stats.history_versions_count} recorded in memory_history")
 
         if stats.top_records:
-            print("\nTop Accessed Records (Promotion Candidates for CORE.md):")
+            print("\nTop Accessed Records (Promotion Candidates for DIRECTORY.tsv):")
             for t in stats.top_records:
                 ttl_part = f" | ttl={t.ttl_days}d" if t.ttl_days is not None else ""
                 print(f"  * [{t.namespace}] {t.topic} (v{t.version} | {t.access_count} hits{ttl_part})")
-        print("\nTip: Run 'mem promote' to generate ready-to-use markdown for CORE.md Semantic Directory.")
+        print("\nTip: Run 'mem promote' to generate ready-to-append rows for ~/.gemini/agents/DIRECTORY.tsv.")
 
 def build_parser(controller: MemoryEngineController) -> argparse.ArgumentParser:
     json_parent = argparse.ArgumentParser(add_help=False)
@@ -2647,7 +2834,7 @@ def build_parser(controller: MemoryEngineController) -> argparse.ArgumentParser:
     p_backup.add_argument("dest_path", nargs="?", default=None, help="Optional backup file destination")
     p_backup.set_defaults(func=controller.cmd_backup)
 
-    p_promote = sub.add_parser("promote", help="Promote high-traffic or recent L2 topics to CORE.md Semantic Directory")
+    p_promote = sub.add_parser("promote", help="Promote high-traffic or recent L2 topics as ready-to-append rows for ~/.gemini/agents/DIRECTORY.tsv")
     p_promote.add_argument("--ns", default=None, help="Filter by namespace")
     p_promote.add_argument("--limit", type=int, default=5, help="Candidate limit (default: 5)")
     p_promote.add_argument("--by", choices=["hits", "recent"], default="hits", help="Sort order")

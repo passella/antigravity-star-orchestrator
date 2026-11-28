@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import contextlib
 import importlib.util
+import io
 from importlib.machinery import SourceFileLoader
 import json
 import os
@@ -9,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
 if os.path.isfile(os.path.join(os.path.dirname(__file__), "mem")):
@@ -329,6 +332,355 @@ class TestControllerAndCliIntegration(unittest.TestCase):
         args_backup.func(args_backup)
         args_gc = parser.parse_args(['gc', '--force', '--json'])
         args_gc.func(args_gc)
+
+class TestDirectoryTsvRegistry(unittest.TestCase):
+
+    HEADER = "domain\tkind\tpath\textends\tl2_topics\tsummary"
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.home = os.path.join(self.test_dir, 'home')
+        self.agents_dir = os.path.join(self.home, '.gemini', 'agents')
+        for name in ('agent-a', 'agent-b', 'agent-dev-base'):
+            os.makedirs(os.path.join(self.agents_dir, name), exist_ok=True)
+            with open(os.path.join(self.agents_dir, name, 'AGENT.md'), 'w', encoding='utf-8') as f:
+                f.write('# ' + name + '\n> **HERANÇA OBRIGATÓRIA (`EXTENDS`):** [agent-dev-base](~/.gemini/agents/agent-dev-base/AGENT.md)\n' if name == 'agent-b' else '# ' + name + '\n')
+        self.env = mock.patch.dict(os.environ, {'HOME': self.home})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _write_tsv(self, rows):
+        with open(os.path.join(self.agents_dir, 'DIRECTORY.tsv'), 'w', encoding='utf-8') as f:
+            f.write('\n'.join([self.HEADER] + rows) + '\n')
+
+    def test_validate_directory_tsv_schema(self):
+        rows, errors = DomainPolicy.validate_directory_tsv('')
+        self.assertEqual(rows, [])
+        self.assertEqual(len(errors), 1)
+        _, errors = DomainPolicy.validate_directory_tsv('domain kind path extends l2_topics summary\n')
+        self.assertEqual(len(errors), 1)
+        good = '\n'.join([
+            self.HEADER,
+            'global\tglobal\t-\t-\t-\tGlobal',
+            'a\tspecialist\t~/.gemini/agents/agent-a/AGENT.md\t-\tt1,t2\tA',
+            '',
+            'proj:x\tproject\t-\t-\tt\tX',
+        ])
+        rows, errors = DomainPolicy.validate_directory_tsv(good)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rows), 3)
+        bad = '\n'.join([
+            self.HEADER,
+            'a\tspecialist\t~/.gemini/agents/agent-missing/AGENT.md\t-\t-\t-',
+            'a\tspecialist\t~/.gemini/agents/agent-a/AGENT.md\t-\t-\t-',
+            'c\tweird\t-\t-\t-\t-',
+            'd\tproject\t-\t-',
+            '\tglobal\t-\t-\t-\t-',
+            'e\tspecialist\t-\t-\t-\t-',
+        ])
+        _, errors = DomainPolicy.validate_directory_tsv(bad)
+        self.assertEqual(len(errors), 6)
+
+    def test_check_agents_registered_prefers_directory_tsv(self):
+        core = '- **`a`**: x\n- **`b`**: y\n'
+        missing, present = DomainPolicy.check_agents_registered(core, self.agents_dir)
+        self.assertEqual((missing, present), ([], ['agent-a', 'agent-b']))
+        self._write_tsv(['a\tspecialist\t~/.gemini/agents/agent-a/AGENT.md\t-\t-\tA', 'renamed\tspecialist\t~/.gemini/agents/agent-b/AGENT.md\t-\t-\tB'])
+        missing, present = DomainPolicy.check_agents_registered('', self.agents_dir)
+        self.assertEqual((missing, present), ([], ['agent-a', 'agent-b']))
+        self._write_tsv(['a\tspecialist\t~/.gemini/agents/agent-a/AGENT.md\t-\t-\tA'])
+        missing, present = DomainPolicy.check_agents_registered(core, self.agents_dir)
+        self.assertEqual((missing, present), (['agent-b'], ['agent-a']))
+
+    def test_structural_parity_directory_pointer_is_optional(self):
+        sec = '## 🧭 3. Semantic Directory\n- **`global`**: desc'
+        pointer = '\n- **Catálogo de especialistas & projetos:** ~/.gemini/agents/DIRECTORY.tsv (lido apenas pelo orchestrator).'
+        for core, tpl, dflt in [(sec, sec, sec + pointer), (sec + pointer, sec + pointer, sec + pointer), (sec + pointer, sec, sec)]:
+            ok, errs = DomainPolicy.check_structural_parity(core, tpl, dflt)
+            self.assertTrue(ok, errs)
+            self.assertEqual(errs, [])
+
+    def test_make_directory_tsv_row(self):
+        self.assertEqual(DomainPolicy.make_directory_tsv_row('global', [('t1', 's1'), ('t2', 's\t2')]), 'global\tglobal\t-\t-\tt1,t2\ts1; s 2')
+        self.assertEqual(DomainPolicy.make_directory_tsv_row('proj:x', [('t', '')]), 'proj:x\tproject\t-\t-\tt\t-')
+        self.assertEqual(DomainPolicy.make_directory_tsv_row('b', [('t', 's')]), 'b\tspecialist\t~/.gemini/agents/agent-b/AGENT.md\tdev-base\tt\ts')
+        self.assertEqual(DomainPolicy.make_directory_tsv_row('zz', [('t', 's')]), 'zz\tspecialist\t~/.gemini/agents/agent-zz/AGENT.md\t-\tt\ts')
+        _, errors = DomainPolicy.validate_directory_tsv(self.HEADER + '\n' + DomainPolicy.make_directory_tsv_row('b', [('t', 's')]))
+        self.assertEqual(errors, [])
+
+    def _controller(self, core_path, tpl_path):
+        db_path = os.path.join(self.test_dir, 'archival.db')
+        repo = SqliteMemoryRepository(db_path)
+        self.addCleanup(repo.close)
+        return MemoryEngineController(repo=repo, clock=UtcClockAdapter(), mem_dir=self.test_dir, db_path=db_path, core_path=core_path, core_template_path=tpl_path, lock_path=os.path.join(self.test_dir, '.core.lock'))
+
+    def _run_check_core(self, controller, extra):
+        parser = build_parser(controller)
+        args = parser.parse_args(['check-core', '--json', '--skip-db-check'] + extra)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            try:
+                args.func(args)
+            except SystemExit:
+                pass
+        return json.loads(buf.getvalue())
+
+    def test_init_core_emits_directory_pointer_and_check_core_uses_tsv(self):
+        core_path = os.path.join(self.test_dir, 'CORE.md')
+        controller = self._controller(core_path, os.path.join(self.test_dir, 'CORE.template.md'))
+        parser = build_parser(controller)
+        args_init = parser.parse_args(['init', '--user', 'Tester', '--lang', 'pt-BR', '--workspace', '~/w'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            args_init.func(args_init)
+        with open(core_path, encoding='utf-8') as f:
+            core = f.read()
+        section3 = core.split('## 🧭 3.', 1)[1]
+        bullet_lines = [line for line in section3.splitlines() if line.startswith('- ')]
+        self.assertEqual(len(bullet_lines), 2)
+        self.assertTrue(bullet_lines[0].startswith('- **`global`**'))
+        self.assertEqual(bullet_lines[1], '- **Catálogo de especialistas & projetos:** ~/.gemini/agents/DIRECTORY.tsv (lido apenas pelo orchestrator).')
+        self._write_tsv(['a\tspecialist\t~/.gemini/agents/agent-a/AGENT.md\t-\t-\tA', 'b\tspecialist\t~/.gemini/agents/agent-b/AGENT.md\tdev-base\t-\tB'])
+        payload = self._run_check_core(controller, ['--agents-dir', self.agents_dir])
+        self.assertEqual(payload['status'], 'OK', payload['errors'])
+        self.assertTrue(payload['directory_tsv'].endswith('DIRECTORY.tsv'))
+        self._write_tsv(['a\tspecialist\t~/.gemini/agents/agent-a/AGENT.md\t-\t-\tA', 'b\tbogus\t-\t-\t-\tB'])
+        payload = self._run_check_core(controller, ['--agents-dir', self.agents_dir])
+        self.assertEqual(payload['status'], 'FAILED')
+        self.assertEqual(payload['missing_agents'], [])
+        self.assertTrue(any('invalid kind' in e for e in payload['errors']))
+        self._write_tsv(['a\tspecialist\t~/.gemini/agents/agent-a/AGENT.md\t-\t-\tA'])
+        payload = self._run_check_core(controller, ['--agents-dir', self.agents_dir])
+        self.assertEqual(payload['missing_agents'], ['agent-b'])
+
+
+class TestDirectoryTsvSecurityHardening(unittest.TestCase):
+
+    HEADER = "domain\tkind\tpath\textends\tl2_topics\tsummary"
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.home = os.path.join(self.test_dir, 'home')
+        self.agents_dir = os.path.join(self.home, '.gemini', 'agents')
+        self.external_dir = os.path.join(self.test_dir, 'external')
+        os.makedirs(self.external_dir, exist_ok=True)
+        self.external_file = os.path.join(self.external_dir, 'secret.txt')
+        with open(self.external_file, 'w', encoding='utf-8') as f:
+            f.write('> **EXTENDS:** agent-dev-base\n')
+        for name in ('agent-a', 'agent-dev-base'):
+            os.makedirs(os.path.join(self.agents_dir, name), exist_ok=True)
+            with open(os.path.join(self.agents_dir, name, 'AGENT.md'), 'w', encoding='utf-8') as f:
+                f.write('# ' + name + '\n')
+        self.env = mock.patch.dict(os.environ, {'HOME': self.home})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_appsec01_path_traversal_arbitrary_and_tilde_user_rejected(self):
+        outside_agent = os.path.join(self.external_dir, 'AGENT.md')
+        with open(outside_agent, 'w', encoding='utf-8') as f:
+            f.write('# outside\n')
+        wrong_file = os.path.join(self.agents_dir, 'agent-a', 'NOTES.md')
+        with open(wrong_file, 'w', encoding='utf-8') as f:
+            f.write('# notes\n')
+        attack_paths = [
+            '/etc/passwd',
+            outside_agent,
+            wrong_file,
+            '~/.gemini/agents/../../../../etc/passwd',
+            '~/.gemini/agents/agent-a/../agent-a/AGENT.md',
+            '~root/.gemini/agents/agent-a/AGENT.md',
+            '~/.gemini/agents/agent-a/AGENT.md\x00.txt',
+        ]
+        for idx, attack_path in enumerate(attack_paths):
+            tsv = f"{self.HEADER}\nevil{idx}\tspecialist\t{attack_path}\t-\t-\tAttack\n"
+            _, errors = DomainPolicy.validate_directory_tsv(tsv, agents_dir=self.agents_dir)
+            self.assertTrue(len(errors) >= 1, f'Expected rejection for {attack_path!r}')
+
+    def test_appsec01_symlink_agent_and_directory_tsv_rejected(self):
+        sym_agent_dir = os.path.join(self.agents_dir, 'agent-sym')
+        os.makedirs(sym_agent_dir, exist_ok=True)
+        os.symlink(self.external_file, os.path.join(sym_agent_dir, 'AGENT.md'))
+        tsv_sym = f"{self.HEADER}\nsym\tspecialist\t~/.gemini/agents/agent-sym/AGENT.md\t-\t-\tSym\n"
+        _, errors = DomainPolicy.validate_directory_tsv(tsv_sym, agents_dir=self.agents_dir)
+        self.assertTrue(any('symlink' in e for e in errors), errors)
+
+        ext_agent_dir = os.path.join(self.external_dir, 'agent-extdir')
+        os.makedirs(ext_agent_dir, exist_ok=True)
+        with open(os.path.join(ext_agent_dir, 'AGENT.md'), 'w', encoding='utf-8') as f:
+            f.write('# ext\n')
+        os.symlink(ext_agent_dir, os.path.join(self.agents_dir, 'agent-dirsym'))
+        tsv_dirsym = f"{self.HEADER}\ndirsym\tspecialist\t~/.gemini/agents/agent-dirsym/AGENT.md\t-\t-\tDirSym\n"
+        _, dir_errors = DomainPolicy.validate_directory_tsv(tsv_dirsym, agents_dir=self.agents_dir)
+        self.assertTrue(any('symlink' in e for e in dir_errors), dir_errors)
+
+        ext_tsv = os.path.join(self.external_dir, 'DIRECTORY.tsv')
+        with open(ext_tsv, 'w', encoding='utf-8') as f:
+            f.write(f"{self.HEADER}\na\tspecialist\t~/.gemini/agents/agent-a/AGENT.md\t-\t-\tA\n")
+        os.symlink(ext_tsv, os.path.join(self.agents_dir, 'DIRECTORY.tsv'))
+        resolved, tsv_err = DomainPolicy.resolve_directory_tsv_path(self.agents_dir)
+        self.assertIsNone(resolved)
+        self.assertIsNotNone(tsv_err)
+        self.assertIn('symlink', tsv_err)
+        missing, present = DomainPolicy.check_agents_registered('', self.agents_dir)
+        self.assertIn('agent-a', missing)
+        self.assertEqual(present, [])
+
+        core_path = os.path.join(self.test_dir, 'CORE.md')
+        tpl_path = os.path.join(self.test_dir, 'CORE.template.md')
+        db_path = os.path.join(self.test_dir, 'archival.db')
+        repo = SqliteMemoryRepository(db_path)
+        self.addCleanup(repo.close)
+        controller = MemoryEngineController(repo=repo, clock=UtcClockAdapter(), mem_dir=self.test_dir, db_path=db_path, core_path=core_path, core_template_path=tpl_path, lock_path=os.path.join(self.test_dir, '.core.lock'))
+        parser = build_parser(controller)
+        args_init = parser.parse_args(['init', '--user', 'Tester', '--lang', 'pt-BR', '--workspace', '~/w'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            args_init.func(args_init)
+        args_check = parser.parse_args(['check-core', '--json', '--skip-db-check', '--agents-dir', self.agents_dir])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                args_check.func(args_check)
+        self.assertEqual(cm.exception.code, 1)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload['status'], 'FAILED')
+        self.assertTrue(any('symlink' in e for e in payload['errors']), payload['errors'])
+
+    def test_appsec02_formula_injection_neutralized(self):
+        self.assertEqual(DomainPolicy.tsv_cell('-'), '-')
+        self.assertEqual(DomainPolicy.tsv_cell(''), '-')
+        self.assertEqual(DomainPolicy.tsv_cell('normal-text'), 'normal-text')
+        for payload in ("=CMD|' /C calc'!A0", '+1+1', "-2+3+cmd|' /C calc'!A0", '@SUM(1+1)', '  =1+1', '\t+2'):
+            sanitized = DomainPolicy.tsv_cell(payload)
+            self.assertTrue(sanitized.startswith("'"), f'Expected apostrophe prefix for {payload!r}, got {sanitized!r}')
+        row = DomainPolicy.make_directory_tsv_row('a', [("=CMD|' /C calc'!A0", '@SUM(1+1)')], agents_dir=self.agents_dir)
+        cells = row.split('\t')
+        self.assertEqual(len(cells), 6)
+        self.assertTrue(cells[4].startswith("'="))
+        self.assertTrue(cells[5].startswith("'@"))
+        joined_dash = DomainPolicy.make_directory_tsv_row('global', [('-', '-'), ('t2', 's2')])
+        joined_cells = joined_dash.split('\t')
+        self.assertTrue(joined_cells[4].startswith("'-"))
+        self.assertTrue(joined_cells[5].startswith("'-"))
+
+    def test_appsec03_unicode_line_breaks_control_chars_and_namespace_sanitization(self):
+        with self.assertRaises(DomainValidationError):
+            DomainPolicy.make_directory_tsv_row('bad\tns\nrow', [('t', 's')])
+        with self.assertRaises(DomainValidationError):
+            DomainPolicy.make_directory_tsv_row('global\n', [('t', 's')])
+        self.assertEqual(DomainPolicy.make_directory_tsv_row('global', []), 'global\tglobal\t-\t-\t-\t-')
+        for bad_char in ('\x00', '\x0b', '\x0c', '\x1c', '\x85', '\u2028', '\u2029'):
+            row = DomainPolicy.make_directory_tsv_row('global', [(f't{bad_char}1', f'hello{bad_char}injected')])
+            self.assertNotIn(bad_char, row)
+            rows, errors = DomainPolicy.validate_directory_tsv(f"{self.HEADER}\n{row}\n", agents_dir=self.agents_dir)
+            self.assertEqual(errors, [], f'Unexpected errors for {bad_char!r}: {errors}')
+            self.assertEqual(len(rows), 1)
+            raw_tsv = f"{self.HEADER}\nglobal\tglobal\t-\t-\tt1\thello{bad_char}injected\n"
+            _, raw_errors = DomainPolicy.validate_directory_tsv(raw_tsv, agents_dir=self.agents_dir)
+            self.assertTrue(len(raw_errors) >= 1, f'Expected parser rejection for raw {bad_char!r}')
+
+    def test_appsec04_non_specialist_path_spoofing_and_domain_format(self):
+        spoofed = '\n'.join([
+            self.HEADER,
+            'proj:fake\tproject\t/nonexistent/agent-unregistered/anything\t-\t-\tSpoofed',
+            'global\tglobal\t~/.gemini/agents/agent-a/AGENT.md\t-\t-\tSpoofedGlobal',
+            'not-global\tglobal\t-\t-\t-\tBadGlobalDomain',
+            'badproj\tproject\t-\t-\t-\tBadProjDomain',
+            'BadSpec\tspecialist\t~/.gemini/agents/agent-a/AGENT.md\t-\t-\tBadSpecDomain',
+        ])
+        rows, errors = DomainPolicy.validate_directory_tsv(spoofed, agents_dir=self.agents_dir)
+        self.assertEqual(len(errors), 5, errors)
+        registered = DomainPolicy.directory_registered_names([
+            {'domain': 'proj:fake', 'kind': 'project', 'path': '/nonexistent/agent-unregistered/anything'},
+            {'domain': 'global', 'kind': 'global', 'path': '/nonexistent/agent-also-spoofed/AGENT.md'},
+        ])
+        self.assertNotIn('agent-unregistered', registered)
+        self.assertNotIn('agent-also-spoofed', registered)
+        self.assertIn('proj:fake', registered)
+
+    def test_appsec05_bounded_read_and_no_symlink_follow_in_promote(self):
+        sym_dir = os.path.join(self.agents_dir, 'agent-symext')
+        os.makedirs(sym_dir, exist_ok=True)
+        os.symlink(self.external_file, os.path.join(sym_dir, 'AGENT.md'))
+        row_sym = DomainPolicy.make_directory_tsv_row('symext', [('t', 's')], agents_dir=self.agents_dir)
+        self.assertEqual(row_sym.split('\t')[3], '-')
+
+        huge_dir = os.path.join(self.agents_dir, 'agent-huge')
+        os.makedirs(huge_dir, exist_ok=True)
+        with open(os.path.join(huge_dir, 'AGENT.md'), 'w', encoding='utf-8') as f:
+            f.write('# Huge\n' + ('x' * 5000) + '\n> **EXTENDS:** agent-dev-base\n')
+        row_huge = DomainPolicy.make_directory_tsv_row('huge', [('t', 's')], agents_dir=self.agents_dir)
+        self.assertEqual(row_huge.split('\t')[3], '-')
+
+        ok_dir = os.path.join(self.agents_dir, 'agent-okext')
+        os.makedirs(ok_dir, exist_ok=True)
+        with open(os.path.join(ok_dir, 'AGENT.md'), 'w', encoding='utf-8') as f:
+            f.write('# Ok\n> **EXTENDS:** agent-dev-base\n' + ('x' * 5000))
+        row_ok = DomainPolicy.make_directory_tsv_row('okext', [('t', 's')], agents_dir=self.agents_dir)
+        self.assertEqual(row_ok.split('\t')[3], 'dev-base')
+
+
+class TestTrimmedRealCoreSimulation(unittest.TestCase):
+
+    POINTER = '- **Catálogo de especialistas & projetos:** ~/.gemini/agents/DIRECTORY.tsv (lido apenas pelo orchestrator).'
+
+    def setUp(self):
+        mem_dir = os.path.dirname(MEM_PATH)
+        self.real_core = os.path.join(mem_dir, 'CORE.md')
+        self.real_tpl = os.path.join(mem_dir, 'CORE.template.md')
+        self.real_agents = os.path.join(mem_dir, '..', 'agents')
+        if not (os.path.isfile(self.real_core) and os.path.isfile(self.real_tpl) and os.path.isfile(os.path.join(self.real_agents, 'DIRECTORY.tsv'))):
+            self.skipTest('Real CORE.md/CORE.template.md/DIRECTORY.tsv absent in clean CI environment')
+        self.test_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.test_dir, True)
+
+    @classmethod
+    def trim_section3(cls, content):
+        out = []
+        in_sec = False
+        for line in content.splitlines():
+            if line.startswith('## '):
+                in_sec = line.startswith('## 🧭 3.')
+            if in_sec and line.startswith('- **') and not line.startswith('- **`global`**'):
+                continue
+            if line.startswith('<!-- Especialistas:') or line.startswith('<!-- Projetos:'):
+                continue
+            out.append(line)
+            if in_sec and line.startswith('- **`global`**'):
+                out.append(cls.POINTER)
+        return '\n'.join(out) + '\n'
+
+    def test_check_core_passes_on_trimmed_core_copy(self):
+        with open(self.real_core, encoding='utf-8') as f:
+            trimmed = self.trim_section3(f.read())
+        with open(self.real_tpl, encoding='utf-8') as f:
+            tpl = f.read()
+        self.assertIn(self.POINTER, trimmed)
+        core_path = os.path.join(self.test_dir, 'CORE.md')
+        with open(core_path, 'w', encoding='utf-8') as f:
+            f.write(trimmed)
+        for tpl_content in (tpl, self.trim_section3(tpl)):
+            tpl_path = os.path.join(self.test_dir, 'CORE.template.md')
+            with open(tpl_path, 'w', encoding='utf-8') as f:
+                f.write(tpl_content)
+            db_path = os.path.join(self.test_dir, 'archival.db')
+            repo = SqliteMemoryRepository(db_path)
+            try:
+                controller = MemoryEngineController(repo=repo, clock=UtcClockAdapter(), mem_dir=self.test_dir, db_path=db_path, core_path=core_path, core_template_path=tpl_path, lock_path=os.path.join(self.test_dir, '.core.lock'))
+                args = build_parser(controller).parse_args(['check-core', '--json', '--skip-db-check', '--agents-dir', os.path.abspath(self.real_agents)])
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    args.func(args)
+            finally:
+                repo.close()
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload['status'], 'OK', payload['errors'])
+            self.assertEqual(payload['missing_agents'], [])
+
 
 class TestConcurrencyAndStress(unittest.TestCase):
 

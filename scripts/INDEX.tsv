@@ -1,0 +1,4 @@
+id	runner	tags	args	path	summary
+git-commit-context	python3	git,commit,diff,context,secrets,semver,json	--repo,--mode,--files,--max-diff-lines,--json	python/git_commit_context.py	Coleta contexto read-only de commit Git (<200ms) com status -z, manifestos SSOT, tags SemVer, filtro i18n/lockfiles, deteccao mascarada de segredos e --json.
+handoff-cleanup	python3	handoff,cleanup,claim-check,tmp,json	--dir,--max-age-minutes,--dry-run,--ensure-dir,--json	python/handoff_cleanup.py	Limpeza segura depth-1 (anti-symlink) de arquivos de handoff >24h em /tmp/agy-handoffs/ com --dry-run e --json.
+quality-gate	run_workflow	quality-gate,qa,appsec,ci-cd,session-reuse	dev_domain,change_summary,payload_file,paths,include_cicd,max_rounds	workflows/quality_gate.py	Workflow reutilizavel run_workflow para ciclo dev <-> qa/appsec(/ci-cd) com reuso de sessao e Claim-Check.
