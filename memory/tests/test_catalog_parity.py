@@ -11,6 +11,56 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 README_ENV_VAR = "GEMINI_README_PATH"
 STANDARD_EXTENDS_PREFIX = "> **HERANÇA OBRIGATÓRIA (`EXTENDS`):** [agent-dev-base](~/.gemini/agents/agent-dev-base/AGENT.md)"
 
+PUBLIC_DOC_FILES = (
+    "README.md",
+    "README.en.md",
+    "README.es.md",
+    "README.zh-CN.md",
+)
+
+CORE_BASE_FILES = (
+    "GEMINI.md",
+    "agents/COMMON_INSTRUCTIONS.md",
+    "agents/orchestrator/AGENT.md",
+    "agents/MODEL_ROUTING.md",
+    "memory/CORE.template.md",
+)
+
+BASELINE_SPECIALIST_DOMAINS = frozenset({
+    "default",
+    "git",
+    "ts-mcp",
+    "android-re",
+    "android-dev",
+    "python",
+    "linux-desktop",
+    "web",
+    "oreilly-dl",
+    "rust",
+    "epub-translator",
+    "kotlin",
+    "qa",
+    "appsec",
+    "go",
+    "docker-sandbox",
+    "react-ts",
+    "llm-agents",
+    "ci-cd",
+    "linux-gaming",
+    "fromsoft-modding",
+    "blender",
+})
+
+BASELINE_PROJECT_SLUGS = frozenset({
+    "github-scrap",
+    "install-in-arch",
+    "strix",
+    "install-appimage",
+})
+
+DIRECTORY_TSV_HEADER = "domain\tkind\tpath\textends\tl2_topics\tsummary"
+DIRECTORY_TSV_KINDS = frozenset({"global", "specialist", "project"})
+
 
 def resolve_readme_path(
     repo_root: Path | None = None,
@@ -51,40 +101,6 @@ def has_standard_extends_header(agent_content: str) -> bool:
     return any(line.strip().startswith(STANDARD_EXTENDS_PREFIX) for line in agent_content.splitlines()[:10])
 
 
-def extract_readme_section_8_1(readme_content: str) -> str:
-    match = re.search(r"(?ms)^### 8\.1\..*?(?=^### 8\.2\.|^## |\Z)", readme_content)
-    if not match:
-        raise ValueError("Section 8.1 not found in README.md")
-    return match.group(0)
-
-
-def extract_readme_listed_agents(section_8_1: str) -> set[str]:
-    return set(re.findall(r"\*\*`(agent-[a-z0-9-]+)`\*\*", section_8_1))
-
-
-def parse_readme_inheritance_map(section_8_1: str) -> dict[str, str]:
-    inheritance: dict[str, str] = {}
-    in_local_catalog_table = False
-    for raw_line in section_8_1.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("|"):
-            if in_local_catalog_table and line:
-                in_local_catalog_table = False
-            continue
-        cells = [cell.strip() for cell in line.strip("|").split("|")]
-        if len(cells) >= 4 and "Herança" in cells[3]:
-            in_local_catalog_table = True
-            continue
-        if not in_local_catalog_table or len(cells) < 4:
-            continue
-        if set(cells[0].replace(":", "").replace("-", "").strip()) == set():
-            continue
-        id_match = re.search(r"\*\*`(agent-[a-z0-9-]+)`\*\*", cells[0])
-        if id_match:
-            inheritance[id_match.group(1)] = cells[3]
-    return inheritance
-
-
 def extract_dev_base_scope_agents(dev_base_content: str) -> set[str]:
     header_block = dev_base_content.split("\n---", 1)[0]
     scope_lines = [line for line in header_block.splitlines() if line.strip().startswith("> **Escopo:**")]
@@ -101,6 +117,122 @@ def is_agent_registered_in_core(core_content: str, agent_name: str) -> bool:
     )
 
 
+def parse_directory_tsv(tsv_content: str) -> tuple[list[list[str]], list[str]]:
+    lines = tsv_content.splitlines()
+    if not lines or lines[0] != DIRECTORY_TSV_HEADER:
+        return [], ["invalid header"]
+    rows: list[list[str]] = []
+    errors: list[str] = []
+    for lineno, line in enumerate(lines[1:], start=2):
+        if not line.strip():
+            continue
+        cells = line.split("\t")
+        if len(cells) != 6:
+            errors.append(f"line {lineno}: {len(cells)} columns")
+            continue
+        if cells[1] not in DIRECTORY_TSV_KINDS:
+            errors.append(f"line {lineno}: invalid kind {cells[1]!r}")
+        elif cells[1] == "specialist" and not Path(cells[2]).expanduser().is_file():
+            errors.append(f"line {lineno}: specialist path not found {cells[2]!r}")
+        rows.append(cells)
+    return rows, errors
+
+
+def is_agent_registered_in_directory(rows: list[list[str]], agent_name: str) -> bool:
+    clean_name = agent_name.removeprefix("agent-")
+    for cells in rows:
+        if cells[0] in (clean_name, agent_name):
+            return True
+        if cells[2] not in ("", "-") and Path(cells[2]).expanduser().parent.name == agent_name:
+            return True
+    return False
+
+
+def collect_forbidden_identifiers(
+    directory_tsv_path: Path | None = None,
+    agents_dir: Path | None = None,
+) -> tuple[set[str], set[str]]:
+    specialist_domains = set(BASELINE_SPECIALIST_DOMAINS)
+    project_slugs = set(BASELINE_PROJECT_SLUGS)
+    if directory_tsv_path is not None and directory_tsv_path.is_file():
+        rows, _ = parse_directory_tsv(read_text(directory_tsv_path))
+        for cells in rows:
+            domain, kind = cells[0], cells[1]
+            if kind == "specialist":
+                specialist_domains.add(domain)
+                if cells[2] not in ("", "-"):
+                    parent_name = Path(cells[2]).expanduser().parent.name
+                    if parent_name.startswith("agent-"):
+                        specialist_domains.add(parent_name.removeprefix("agent-"))
+            elif kind == "project":
+                project_slugs.add(domain.removeprefix("proj:"))
+    if agents_dir is not None and agents_dir.is_dir():
+        for name, _ in discover_agents(agents_dir):
+            specialist_domains.add(name.removeprefix("agent-"))
+    return specialist_domains, project_slugs
+
+
+def find_specialist_leaks_in_text(
+    text: str,
+    specialist_domains: set[str] | frozenset[str],
+    project_slugs: set[str] | frozenset[str],
+    *,
+    allow_mem_runtime_refs: bool = False,
+) -> list[tuple[int, str, str]]:
+    leaks: list[tuple[int, str, str]] = []
+    hyphenated_domains = sorted(d for d in specialist_domains if "-" in d)
+    all_domains = sorted(specialist_domains)
+    sorted_projects = sorted(project_slugs)
+
+    agent_path_re = re.compile(r"agents/agent-")
+    agent_id_re = re.compile(r"\bagent-(?!id\b|memory-architecture\b)[a-z0-9][a-z0-9-]*\b")
+    proj_prefix_re = re.compile(r"\bproj:(?!<)[a-zA-Z0-9._-]+")
+    fixed_catalog_re = re.compile(
+        r"(?:\b\d+\s+(?:agentes?\s+especialistas|specialist\s+agents|个专家智能体)|Cat[aá]logo\s+Completo\s+(?:dos|de\s+los)\s+\d+\s+Agentes|Complete\s+Catalog\s+of\s+the\s+\d+\s+Specialist)",
+        re.IGNORECASE,
+    )
+    quoted_domain_re = (
+        re.compile(r"(?:`|\")(" + "|".join(re.escape(d) for d in all_domains) + r")(?:`|\")")
+        if all_domains
+        else None
+    )
+    hyphenated_domain_re = (
+        re.compile(r"\b(" + "|".join(re.escape(d) for d in hyphenated_domains) + r")\b")
+        if hyphenated_domains
+        else None
+    )
+    project_slug_re = (
+        re.compile(r"\b(" + "|".join(re.escape(p) for p in sorted_projects) + r")\b")
+        if sorted_projects
+        else None
+    )
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if agent_path_re.search(line):
+            leaks.append((lineno, "agents/agent-", line.strip()))
+        for m in agent_id_re.finditer(line):
+            token = m.group(0)
+            if allow_mem_runtime_refs and token == "agent-dev-base" and (
+                "EXTENDS" in line or 'item == "agent-"' in line
+            ):
+                continue
+            leaks.append((lineno, token, line.strip()))
+        for m in proj_prefix_re.finditer(line):
+            leaks.append((lineno, m.group(0), line.strip()))
+        if project_slug_re:
+            for m in project_slug_re.finditer(line):
+                leaks.append((lineno, m.group(1), line.strip()))
+        if hyphenated_domain_re:
+            for m in hyphenated_domain_re.finditer(line):
+                leaks.append((lineno, m.group(1), line.strip()))
+        if quoted_domain_re:
+            for m in quoted_domain_re.finditer(line):
+                leaks.append((lineno, m.group(0), line.strip()))
+        if fixed_catalog_re.search(line):
+            leaks.append((lineno, "fixed specialist catalog", line.strip()))
+    return leaks
+
+
 class TestCatalogParityHelpersUnit(unittest.TestCase):
 
     def setUp(self):
@@ -108,10 +240,6 @@ class TestCatalogParityHelpersUnit(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
-
-    def test_missing_section_8_1_raises_value_error(self):
-        with self.assertRaises(ValueError):
-            extract_readme_section_8_1("# Title\n\n### 8.2. Next\n")
 
     def test_falsy_and_excluded_agents(self):
         self.assertEqual(discover_agents(os.path.join(self.test_dir, "missing")), [])
@@ -160,23 +288,7 @@ class TestCatalogParityHelpersUnit(unittest.TestCase):
         self.assertTrue(declares_extends_dev_base(standard))
         self.assertTrue(has_standard_extends_header(standard))
 
-    def test_clean_ci_readme_and_dev_base_parsing(self):
-        sample_readme = (
-            "### 8.1. Tabela\n\n"
-            "| ID do Agente | Caminho | Status | Namespace | Papel |\n"
-            "| :--- | :--- | :--- | :--- | :--- |\n"
-            "| **`agent-default`** | `agents/agent-default/AGENT.md` | OK | `default` | General |\n\n"
-            "| ID do Agente | Caminho | Namespace | Herança (`EXTENDS`) | Escopo |\n"
-            "| :--- | :--- | :--- | :--- | :--- |\n"
-            "| **`agent-qa`** | `agents/agent-qa/AGENT.md` | `qa` | `agent-dev-base` | QA |\n"
-            "| **`agent-git`** | `agents/agent-git/AGENT.md` | `git` | Independente | Git |\n\n"
-            "### 8.2. Modo 1\n"
-        )
-        section = extract_readme_section_8_1(sample_readme)
-        listed = extract_readme_listed_agents(section)
-        self.assertEqual(listed, {"agent-default", "agent-qa", "agent-git"})
-        inh_map = parse_readme_inheritance_map(section)
-        self.assertEqual(inh_map, {"agent-qa": "`agent-dev-base`", "agent-git": "Independente"})
+    def test_dev_base_scope_parsing(self):
         dev_base_md = (
             "# Base (`agent-dev-base`)\n"
             "> **Escopo:** SSOT para `agent-qa`, `agent-rust`.\n"
@@ -191,6 +303,60 @@ class TestCatalogParityHelpersUnit(unittest.TestCase):
         self.assertTrue(is_agent_registered_in_core("- **`agent-qa`**: desc\n", "agent-qa"))
         self.assertTrue(is_agent_registered_in_core("- (`~/.gemini/agents/agent-qa/AGENT.md`)\n", "agent-qa"))
 
+    def test_parse_directory_tsv_schema_and_registration(self):
+        agent_md = Path(self.test_dir) / "agent-qa" / "AGENT.md"
+        agent_md.parent.mkdir(parents=True)
+        agent_md.write_text("# qa\n", encoding="utf-8")
+        self.assertEqual(parse_directory_tsv(""), ([], ["invalid header"]))
+        self.assertEqual(parse_directory_tsv("domain\tkind\n"), ([], ["invalid header"]))
+        content = (
+            f"{DIRECTORY_TSV_HEADER}\n"
+            "global\tglobal\t-\t-\t-\tGlobal\n"
+            f"qa\tspecialist\t{agent_md}\tdev-base\tt1\tQA\n"
+            "\n"
+            "proj:x\tproject\t-\t-\tt\tX\n"
+        )
+        rows, errors = parse_directory_tsv(content)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(is_agent_registered_in_directory(rows, "agent-qa"))
+        self.assertFalse(is_agent_registered_in_directory(rows, "agent-rust"))
+        path_only = [["other-name", "specialist", str(agent_md), "-", "-", "-"]]
+        self.assertTrue(is_agent_registered_in_directory(path_only, "agent-qa"))
+        bad = (
+            f"{DIRECTORY_TSV_HEADER}\n"
+            "a\tspecialist\t~/nope/agent-a/AGENT.md\t-\t-\t-\n"
+            "b\tweird\t-\t-\t-\t-\n"
+            "c\tproject\t-\t-\n"
+        )
+        _, bad_errors = parse_directory_tsv(bad)
+        self.assertEqual(len(bad_errors), 3)
+
+    def test_specialist_leak_detector(self):
+        clean = (
+            "Arquitetura com orchestrator, DIRECTORY.tsv, CORE.md e agentes especialistas.\n"
+            "Subagentes usam <agent-id>/AGENT.md e proj:<repo> para projetos locais.\n"
+            "Suporta multi-agent, git commit e python3.\n"
+        )
+        self.assertEqual(
+            find_specialist_leaks_in_text(clean, BASELINE_SPECIALIST_DOMAINS, BASELINE_PROJECT_SLUGS),
+            [],
+        )
+
+        leaky = (
+            "Use agent-git e agent-qa ou `rust` e fromsoft-modding.\n"
+            "Projeto proj:strix e 22 Agentes Especialistas.\n"
+        )
+        leaks = find_specialist_leaks_in_text(leaky, BASELINE_SPECIALIST_DOMAINS, BASELINE_PROJECT_SLUGS)
+        reasons = {reason for _, reason, _ in leaks}
+        self.assertIn("agent-git", reasons)
+        self.assertIn("agent-qa", reasons)
+        self.assertIn("`rust`", reasons)
+        self.assertIn("fromsoft-modding", reasons)
+        self.assertIn("proj:strix", reasons)
+        self.assertIn("strix", reasons)
+        self.assertIn("fixed specialist catalog", reasons)
+
 
 class TestRepositoryCatalogParity(unittest.TestCase):
 
@@ -198,8 +364,13 @@ class TestRepositoryCatalogParity(unittest.TestCase):
         self.agents_dir = REPO_ROOT / "agents"
         self.readme_path, self.readme_from_env = resolve_readme_path()
         self.core_path = REPO_ROOT / "memory" / "CORE.md"
+        self.directory_tsv_path = self.agents_dir / "DIRECTORY.tsv"
         self.dev_base_path = self.agents_dir / "agent-dev-base" / "AGENT.md"
         self.discovered = discover_agents(self.agents_dir)
+        self.specialist_domains, self.project_slugs = collect_forbidden_identifiers(
+            self.directory_tsv_path,
+            self.agents_dir,
+        )
 
     def _require_readme_content(self) -> str:
         if self.readme_from_env:
@@ -216,7 +387,7 @@ class TestRepositoryCatalogParity(unittest.TestCase):
 
     def test_readme_resolution_respects_env_and_sandbox_gracefully(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            case = TestRepositoryCatalogParity("test_agents_listed_in_readme_section_8_1")
+            case = TestRepositoryCatalogParity("test_public_readmes_have_zero_specialist_or_project_leaks")
             case.agents_dir = Path(tmpdir) / "agents"
             case.core_path = Path(tmpdir) / "CORE.md"
             case.dev_base_path = case.agents_dir / "agent-dev-base" / "AGENT.md"
@@ -244,20 +415,26 @@ class TestRepositoryCatalogParity(unittest.TestCase):
             )
             self.assertEqual(case._require_readme_content(), "# Override\n")
 
-    def test_agents_registered_in_core_when_present(self):
+    def test_directory_tsv_schema_when_present(self):
+        if not self.directory_tsv_path.is_file():
+            self.skipTest("DIRECTORY.tsv absent in clean CI environment")
+        rows, errors = parse_directory_tsv(read_text(self.directory_tsv_path))
+        self.assertEqual(errors, [], f"DIRECTORY.tsv schema errors: {errors}")
+        self.assertTrue(any(cells[0] == "global" and cells[1] == "global" for cells in rows))
+
+    def test_agents_registered_in_directory_when_present(self):
+        if self.directory_tsv_path.is_file():
+            rows, _ = parse_directory_tsv(read_text(self.directory_tsv_path))
+            missing = [name for name, _ in self.discovered if not is_agent_registered_in_directory(rows, name)]
+            self.assertEqual(missing, [], f"Agents missing in DIRECTORY.tsv: {missing}")
+            return
         if not self.core_path.is_file():
-            self.skipTest("CORE.md absent in clean CI environment")
+            self.skipTest("DIRECTORY.tsv and CORE.md absent in clean CI environment")
         core_content = read_text(self.core_path)
         missing = [name for name, _ in self.discovered if not is_agent_registered_in_core(core_content, name)]
-        self.assertEqual(missing, [], f"Agents missing in CORE.md: {missing}")
+        self.assertEqual(missing, [], f"Agents missing in CORE.md (fallback): {missing}")
 
-    def test_agents_listed_in_readme_section_8_1(self):
-        section_8_1 = extract_readme_section_8_1(self._require_readme_content())
-        listed_in_readme = extract_readme_listed_agents(section_8_1)
-        missing = [name for name, _ in self.discovered if name not in listed_in_readme]
-        self.assertEqual(missing, [], f"Agents missing in README.md Section 8.1: {missing}")
-
-    def test_extending_agents_parity_with_dev_base_and_readme(self):
+    def test_extending_agents_parity_with_dev_base_when_present(self):
         extending_agents: set[str] = set()
         independent_local_agents: set[str] = set()
         for name, agent_md_path in self.discovered:
@@ -293,21 +470,52 @@ class TestRepositoryCatalogParity(unittest.TestCase):
                 f"Independent agents unexpectedly listed in agent-dev-base/AGENT.md scope: {false_positive_independent}",
             )
 
-        section_8_1 = extract_readme_section_8_1(self._require_readme_content())
-        inheritance_map = parse_readme_inheritance_map(section_8_1)
-        for name in sorted(extending_agents):
-            self.assertIn(name, inheritance_map, f"{name} missing from README.md Section 8.1 inheritance table")
-            self.assertIn(
-                "agent-dev-base",
-                inheritance_map[name],
-                f"{name} is not marked as inheriting agent-dev-base in README.md Section 8.1",
+    def test_public_readmes_have_zero_specialist_or_project_leaks(self):
+        self._require_readme_content()
+        for rel_path in PUBLIC_DOC_FILES:
+            doc_path = REPO_ROOT / rel_path
+            self.assertTrue(doc_path.is_file(), f"Missing i18n public documentation: {rel_path}")
+            content = read_text(doc_path)
+            self.assertIn("DIRECTORY.tsv", content, f"{rel_path} must reference DIRECTORY.tsv generically")
+            leaks = find_specialist_leaks_in_text(
+                content,
+                self.specialist_domains,
+                self.project_slugs,
             )
-        for name in sorted(independent_local_agents):
-            self.assertIn(name, inheritance_map, f"{name} missing from README.md Section 8.1 inheritance table")
-            self.assertNotIn(
-                "agent-dev-base",
-                inheritance_map[name],
-                f"{name} should not be marked as inheriting agent-dev-base in README.md Section 8.1",
+            self.assertEqual(
+                leaks,
+                [],
+                f"Specialist/project leaks detected in {rel_path}: {leaks[:5]}",
+            )
+
+    def test_core_base_files_are_specialist_agnostic(self):
+        for rel_path in CORE_BASE_FILES:
+            fpath = REPO_ROOT / rel_path
+            if not fpath.is_file():
+                continue
+            leaks = find_specialist_leaks_in_text(
+                read_text(fpath),
+                self.specialist_domains,
+                self.project_slugs,
+            )
+            self.assertEqual(
+                leaks,
+                [],
+                f"Specialist/project leaks detected in {rel_path}: {leaks[:5]}",
+            )
+
+        mem_path = REPO_ROOT / "memory" / "mem"
+        if mem_path.is_file():
+            leaks = find_specialist_leaks_in_text(
+                read_text(mem_path),
+                self.specialist_domains,
+                self.project_slugs,
+                allow_mem_runtime_refs=True,
+            )
+            self.assertEqual(
+                leaks,
+                [],
+                f"Specialist/project leaks detected in memory/mem: {leaks[:5]}",
             )
 
 

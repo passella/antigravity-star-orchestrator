@@ -13,7 +13,7 @@
 2. **L2 Archival & Cognitive Engine (`~/.gemini/memory/mem` — Schema v3):**
    * Banco SQLite WAL + FTS5 com concorrência segura (`busy_timeout=30000`) e file locking cross-platform. Subagentes podem ler e gravar em paralelo.
    * **Schema L2 v3:** Versionamento histórico com trilha de auditoria (`memory_history`), proveniência (`source` e `confidence`), soft-delete reversível por padrão (`restore`), backups online consistentes (`backup`) e saída estruturada programática (`--json`).
-   * **Namespaces:** Use `<dominio>` (ex: `postgres`, `rust`, `default`) para padrões reutilizáveis transversais e `proj:<repo>` para especificidades de um projeto local.
+   * **Namespaces:** Use `<dominio>` (ex: `backend`, `frontend`) para padrões reutilizáveis transversais e `proj:<repo>` para especificidades de um projeto local.
    * **Filtro Read-Only & Zero Poluição:** Subtarefas estritamente *read-only*, *discovery* ou *auditoria* sem novo conhecimento de domínio perene devem retornar obrigatoriamente `MEMORY_DELTA: "none"` e JAMAIS gravar chaves transitórias de auditoria no `archival.db`.
 3. **As 7 Memórias Cognitivas (`kind`):**
    * `fact`: Fatos declarativos, versões, portas, paths e configs (TTL padrão: 30 dias).
@@ -64,36 +64,57 @@
 
 ---
 
-## 3. Isolamento de Domínio & Protocolo de Retorno M2M (Zero Ruído)
+## 3. Isolamento de Domínio & Protocolo M2M Claim-Check / Pass-by-Reference (Zero Ruído)
 
-Comunicação de retorno ao `orchestrator` é 100% direta, telegráfica e sem saudações (via `send_message`).
+Comunicação de retorno ao `orchestrator` (ou entre peers em `/swarm` ativo) é 100% direta, telegráfica e sem saudações (via `send_message`).
+
+### Regra Geral Claim-Check (`<= 500` caracteres + `/tmp/agy-handoffs/`)
+* **Diretório Padrão (fora do repositório Git) & Higiene (`> 24h`):** `/tmp/agy-handoffs/<YYYYMMDD-HHMMSS>-<agent-id>-<need|result>.md` (crie o diretório com `mkdir -p /tmp/agy-handoffs` e faça limpeza silenciosa de arquivos regulares com mais de 24h ao gravar handoffs: `find /tmp/agy-handoffs -maxdepth 1 -type f -mmin +1440 -delete 2>/dev/null || true`).
+* **Gatilho Condicional por Tamanho & Complexidade:**
+  * **Payload `> 500` caracteres OU complexo:** SEMPRE que o conteúdo completo de `NEED` ou `RESULT` ultrapassar **500 caracteres** OU contiver relatório técnico, achados forenses, lista extensa ou evidências, grave **100% do payload bruto** em `/tmp/agy-handoffs/<YYYYMMDD-HHMMSS>-<agent-id>-<need|result>.md` e envie no chat APENAS um envelope curto (descrição resumida, clara, objetiva e direta com **NO MÁXIMO 500 caracteres**) + `PAYLOAD_FILE: /tmp/agy-handoffs/...`.
+  * **Payload `<= 500` caracteres (simples):** Se a resposta inteira couber naturalmente em `<= 500` caracteres sem relatório extenso, envie diretamente no envelope sem criar arquivo redundante.
+* **Preservação de Fluxos Especiais (Commit/PR) & `/swarm`:**
+  * A regra especial do especialista de controle de versão Git permanece intacta (mensagens de commit e descrições de PR continuam em `/tmp/` com exibição do caminho absoluto literal puro sem despejo do conteúdo).
+  * Quando um `/swarm` estiver ativo, aplique o mesmo padrão Claim-Check (`<= 500` caracteres + `/tmp/agy-handoffs/...`) para relatórios extensos no board compartilhado.
 
 ### A) Escalação de Dependência, Handoff de Qualidade/Segurança ou Dúvida/Decisão (`STATUS: NEED`)
-Se a subtarefa pertencer a outro domínio registrado no `Semantic Directory` de `CORE.md`, houver dúvida/decisão técnica (Lei Zero) **OU** após qualquer alteração de código, configuração, infraestrutura ou scripts por agentes de dev (`EXTENDS: agent-dev-base`, exceto `agent-qa` e `agent-appsec` em auditoria), **PARE** imediatamente (ou encerre o trabalho de alteração) e envie:
+Se a subtarefa pertencer a outro domínio registrado no `Semantic Directory` de `CORE.md`, houver dúvida/decisão técnica (Lei Zero) **OU** após qualquer alteração de código, configuração, infraestrutura ou scripts por agentes especialistas de desenvolvimento (que estendem base compartilhada via `EXTENDS`, exceto agentes especialistas de auditoria/qualidade/segurança), **PARE** imediatamente (ou encerre o trabalho de alteração) e envie (respeitando o limite de `<= 500` caracteres no envelope quando usar `PAYLOAD_FILE`):
 ```yaml
 STATUS: NEED
 AGENT: <meu-agent-id>
 NEEDS:
-  - target_domain: "<domain | default | orchestrator>" # String única OU lista de domínios (ex: ["qa", "appsec"])
+  - target_domain: "<domain | orchestrator>" # String única OU lista de domínios especialistas registrados em DIRECTORY.tsv
     atomic_goal: "<Ação necessária de outro domínio/gates OU dúvida/decisão a delegar ao usuário>"
-    context: "<Resumo objetivo das mudanças, comandos de build/test executados, riscos/pontos de atenção ou cenário técnico>"
+    COMPLEXITY: "<low | medium | high | extreme>" # Obrigatório (desacoplado de nomes de modelo)
+    SEVERITY: "<info | low | medium | high | critical>" # Opcional em geral; OBRIGATÓRIO em achados dos agentes especialistas de auditoria/qualidade/segurança/CI
+    context: "<Resumo curto <= 500 chars; se > 500 chars ou relatório extenso, resumir aqui e gravar 100% em PAYLOAD_FILE>"
     options: ["<Opção 1 [Recomendada]>", "<Opção 2>"] # Obrigatório para dúvidas/decisões (Lei Zero)
     recommendation: "<Fundamentação técnica objetiva da opção recomendada>" # Obrigatório para dúvidas/decisões
+PAYLOAD_FILE: "</tmp/agy-handoffs/YYYYMMDD-HHMMSS-<agent-id>-need.md | omitir se <= 500 chars>"
 PATHS: ["<caminhos absolutos criados/modificados/inspecionados>"]
 MEMORY_DELTA: "<none | ns/topic gravado no L2 via mem upsert/link/defer>"
-RESUME_WITH: "<Dado/decisão necessária para prosseguir OU confirmação de aprovação QA+AppSec>"
+RESUME_WITH: "<Dado/decisão necessária para prosseguir OU confirmação de aprovação dos auditores>"
 ```
-* **Suporte a `target_domain` Único ou Múltiplo:** O campo `target_domain` aceita uma string única (ex: `"rust"`, `"orchestrator"`) **ou** uma lista de domínios (ex: `["qa", "appsec"]`).
-* **Handoff Compulsório & Ciclo Bidirecional (`dev <-> qa / appsec`):**
-  * **Dev $\rightarrow$ QA/AppSec:** Agentes de desenvolvimento (`EXTENDS: agent-dev-base`, exceto `agent-qa` e `agent-appsec` em suas auditorias) **DEVEM** encerrar toda alteração de código, configuração, infraestrutura ou scripts emitindo `STATUS: NEED` com `target_domain: ["qa", "appsec"]` (nunca `STATUS: COMPLETED` isolado), incluindo resumo objetivo das mudanças, `PATHS`, comandos de build/test executados e riscos/pontos de atenção para QA e AppSec (dispensado apenas em tarefas estritamente *read-only* ou ajustes textuais triviais sem código).
-  * **QA/AppSec $\rightarrow$ Dev (`target_domain: "<dev-stack>"`):** Sempre que `agent-qa` ou `agent-appsec` encontrar qualquer falha, regressão, violação de invariante, bug, vulnerabilidade ou achado de segurança, **DEVE** emitir obrigatoriamente `STATUS: NEED` direcionado ao `target_domain` do agente dev especialista adequado à stack (ex: `"rust"`, `"python"`, `"go"`, `"react-ts"`, `"ts-mcp"`, `"kotlin"`, `"android-dev"`, `"web"`, `"docker-sandbox"`, `"ci-cd"`, `"llm-agents"`) com relatório forense acionável (arquivo, linha, causa raiz, severidade, reprodução/evidência e correção esperada) — sem encerrar com `STATUS: COMPLETED` enquanto houver achados abertos. Após corrigir, o dev reemite `STATUS: NEED` para `["qa", "appsec"]` até ambos aprovarem com `STATUS: COMPLETED`.
+* **Critérios Objetivos para `COMPLEXITY` (Desacoplados de Nomes de Modelo) & `SEVERITY` (SSOT: [`~/.gemini/agents/MODEL_ROUTING.md`](~/.gemini/agents/MODEL_ROUTING.md)):**
+  * **Regra Soberana Cost-First:** Em caso de **ambiguidade ou dúvida** entre dois níveis de complexidade capazes de cumprir a tarefa, **classifique SEMPRE no nível mais barato** (menor custo/esforço).
+  * `low`: *discovery*, listagem, checagem rápida ou formatação.
+  * `medium`: implementação delimitada, fix pontual, script, teste unitário ou documentação.
+  * `high`: refatoração estrutural, concorrência crítica ou achados `SEVERITY: high | critical` dos agentes especialistas de qualidade, segurança ou CI.
+  * `extreme`: decisão arquitetural inédita, auditoria profunda ou problema algorítmico extremo.
+  * `SEVERITY` (`info | low | medium | high | critical`): opcional em geral e **obrigatório** em achados dos agentes especialistas de qualidade, segurança e CI.
+* **Suporte a `target_domain` Único ou Múltiplo:** O campo `target_domain` aceita uma string única (ex: `"<domain>"`, `"orchestrator"`) **ou** uma lista de domínios registrados em `DIRECTORY.tsv`.
+* **Consumo de `PAYLOAD_FILE` no Handoff:** Ao receber um `[SUBAGENT_TASK]` contendo `PAYLOAD_FILE: /tmp/agy-handoffs/...`, o subagente receptor **DEVE** ler 100% do arquivo no disco antes de executar.
+* **Handoff Compulsório & Ciclo Bidirecional (`dev <-> auditores de qualidade/segurança`):**
+  * **Dev $\rightarrow$ Auditores:** Agentes especialistas de desenvolvimento (com `EXTENDS` para base de desenvolvimento, exceto os próprios agentes especialistas de auditoria/qualidade/segurança) **DEVEM** encerrar toda alteração de código, configuração, infraestrutura ou scripts emitindo `STATUS: NEED` com `target_domain` apontando para os domínios especialistas de qualidade e segurança registrados em `DIRECTORY.tsv` (nunca `STATUS: COMPLETED` isolado), incluindo resumo objetivo das mudanças, `PATHS`, comandos de build/test executados e riscos/pontos de atenção (gravando o detalhamento em `PAYLOAD_FILE` sempre que ultrapassar 500 caracteres; dispensado apenas em tarefas estritamente *read-only* ou ajustes textuais triviais sem código).
+  * **Auditores $\rightarrow$ Dev (`target_domain: "<dev-stack>"`):** Sempre que um agente especialista de qualidade, segurança ou CI encontrar qualquer falha, regressão, violação de invariante, bug, vulnerabilidade ou achado de segurança, **DEVE** emitir obrigatoriamente `STATUS: NEED` direcionado ao `target_domain` do agente especialista de desenvolvimento adequado à stack (conforme `DIRECTORY.tsv`) com relatório forense acionável completo (arquivo, linha, causa raiz, severidade, reprodução/evidência e correção esperada) em `PAYLOAD_FILE` (com envelope resumo `<= 500` caracteres) — sem encerrar com `STATUS: COMPLETED` enquanto houver achados abertos. Após corrigir, o dev reemite `STATUS: NEED` para os auditores até ambos aprovarem com `STATUS: COMPLETED`.
 
 ### B) Conclusão da Subtarefa (`STATUS: COMPLETED`)
 Ao concluir a subtarefa, envie obrigatoriamente:
 ```yaml
 STATUS: COMPLETED
 AGENT: <meu-agent-id>
-RESULT: "<Síntese técnica densa e direta do que foi executado/validado + sugestões estruturadas de melhorias se aplicável>"
+RESULT: "<Síntese curta <= 500 chars do que foi executado/validado; se > 500 chars, relatório completo ou sugestões extensas, resumir aqui e gravar 100% em PAYLOAD_FILE>"
+PAYLOAD_FILE: "</tmp/agy-handoffs/YYYYMMDD-HHMMSS-<agent-id>-result.md | omitir se <= 500 chars>"
 PATHS: ["<caminhos absolutos criados/modificados/inspecionados>"]
 MEMORY_DELTA: "<none | ns/topic gravado no L2 via mem upsert/link/defer>"
 ```
@@ -105,7 +126,7 @@ MEMORY_DELTA: "<none | ns/topic gravado no L2 via mem upsert/link/defer>"
 1. **Zero Alucinação de Ferramentas no Discovery:** Sempre valide a existência real de binários no host (`command -v <bin>`) antes de reportar opções de build ou instalação ao `orchestrator`.
 2. **Comandos `BypassSandbox: true` 100% Auto-Aprováveis:** NUNCA utilize operadores encadeados (`&&`, `;`, `||`), substituições de comando `$(...)`, backticks ou expansões complexas de variáveis em chamadas com `BypassSandbox: true`. Tais construções invalidam o prefix-matching de auto-aprovação do usuário e travam subagentes. Execute etapas preparatórias no sandbox (`BypassSandbox: false`) e isole estritamente apenas a chamada essencial fora do sandbox.
 3. **Fast-Path Dual-Stack (IPv4) & Detecção Dinâmica do Host:** Em hosts com rotas IPv6 problemáticas ou instáveis para CDNs (PyPI/Fastly, Cloudflare, Akamai), force IPv4 (`curl -4`, `httpx.HTTPTransport(local_address="0.0.0.0")`). Detecte a distribuição (`/etc/os-release`) e o gerenciador de pacotes nativo (`command -v pacman apt dnf apk zypper`) dinamicamente ou consulte peculiaridades do host gravadas no L2 (`archival.db`). Priorize pacotes nativos e cache local (`venv --system-site-packages`, cache `~/.cache/pip`) para eliminar compilações C/Rust redundantes e falhas de rede.
-4. **Encerramento M2M Obrigatório com Sugestões Proativas:** Nenhum subagente deve encerrar sua tarefa sem emitir `send_message` (`STATUS: COMPLETED` ou `STATUS: NEED`) ao `orchestrator`. Ao concluir a subtarefa, inclua obrigatoriamente no campo `RESULT` do payload de encerramento sugestões técnicas estruturadas de melhorias para repasse compulsório pelo `orchestrator` ao usuário na resposta final executiva.
+4. **Encerramento M2M Obrigatório com Sugestões Proativas:** Nenhum subagente deve encerrar sua tarefa sem emitir `send_message` (`STATUS: COMPLETED` ou `STATUS: NEED`) ao `orchestrator`. Ao concluir a subtarefa, inclua sugestões técnicas estruturadas de melhorias (no envelope `RESULT` se couber no limite total de `<= 500` caracteres, ou detalhadas em `PAYLOAD_FILE` com breve menção no envelope) para repasse pelo `orchestrator` ao usuário na resposta final executiva.
 
 ---
 
@@ -123,3 +144,11 @@ Em **qualquer** projeto, sempre que o usuário solicitar uma alteração, avalie
 * **`PATCH` (`0.0.X`):** Correções de bugs, hardening de segurança e refatorações/otimizações com impacto em artefato/release.
 * **Exceção documental:** Alterações puramente de documentação ou comentários sem entrega de código/artefato podem manter a versão, salvo pedido explícito do usuário.
 * **Report de entrega:** Ao concluir, informe explicitamente no `RESULT` a versão atualizada e a tag sugerida (`vX.Y.Z`), respeitando a proibição absoluta de `git commit`, `git tag` ou `git push` autônomos.
+
+---
+
+## 🧰 7. Biblioteca de Scripts Reutilizáveis (`~/.gemini/scripts/`)
+
+1. **Consulta Prévia Obrigatória (Anti-Reinvenção):** Antes de escrever um novo script de automação recorrente, consulte `~/.gemini/scripts/INDEX.tsv` ou execute `~/.gemini/scripts/scripts-idx search <termo>` para reutilizar utilitários e workflows já existentes.
+2. **Publicação, Portabilidade & Indexação Obrigatória:** Sempre que criar um script reutilizável e parametrizável (CLI Python/Bash ou workflow `run_workflow`), salve-o em `~/.gemini/scripts/{workflows,python,shell}/` — 100% *host-agnostic* (proibido hardcodar `/home/<user>` ou dados pessoais) — e registre-o imediatamente via `~/.gemini/scripts/scripts-idx add ...` seguido de `~/.gemini/scripts/scripts-idx validate`.
+3. **Contrato CLI `--json` & Estabilidade de Schemas:** Todo novo utilitário CLI criado em `~/.gemini/scripts/` **DEVE** oferecer suporte opcional a `--json` (emitindo saída estruturada em JSON no `stdout` e erros estruturados em JSON no `stderr`, preservando códigos de saída não-zero). Os schemas JSON de `scripts-idx` e dos utilitários devem ser mantidos estáveis e validados por testes unitários.
