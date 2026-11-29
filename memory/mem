@@ -64,12 +64,14 @@ DIRECTORY_TSV_COLUMNS = ("domain", "kind", "path", "extends", "l2_topics", "summ
 DIRECTORY_TSV_KINDS = frozenset({"global", "specialist", "project"})
 DIRECTORY_POINTER_PREFIX = "- **Catálogo de especialistas"
 DIRECTORY_TSV_DISALLOWED_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]")
+TOPIC_DISALLOWED_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 TSV_CELL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 TSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
 AGENT_MD_HEADER_READ_BYTES = 4096
 
 DOMAIN_NAMESPACE_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
 PROJECT_NAMESPACE_PATTERN = re.compile(r"\Aproj:[a-zA-Z0-9._-]+\Z")
+RELATION_PATTERN = re.compile(r"\A[A-Z0-9][A-Z0-9_:-]{0,63}\Z")
 CAMEL_CASE_SPLIT = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 ERROR_STOPWORDS = frozenset({
@@ -482,10 +484,40 @@ class DomainPolicy:
 
     @staticmethod
     def validate_namespace(ns: str) -> None:
-        if not ns or not (DOMAIN_NAMESPACE_PATTERN.match(ns) or PROJECT_NAMESPACE_PATTERN.match(ns)):
+        if (
+            not ns
+            or ns == "proj"
+            or not (DOMAIN_NAMESPACE_PATTERN.match(ns) or PROJECT_NAMESPACE_PATTERN.match(ns))
+        ):
             raise DomainValidationError(
-                f"Invalid namespace '{ns}'. Allowed: '<domain>' (^[a-z0-9][a-z0-9_-]*$) or 'proj:<name>' (^proj:[a-zA-Z0-9._-]+$)"
+                f"Invalid namespace '{ns}'. Allowed: '<domain>' (^[a-z0-9][a-z0-9_-]*$, except 'proj') or 'proj:<name>' (^proj:[a-zA-Z0-9._-]+$)"
             )
+
+    @staticmethod
+    def validate_relation(raw_relation: str) -> str:
+        relation = raw_relation.strip().upper()
+        if not relation or not RELATION_PATTERN.match(relation):
+            raise DomainValidationError(
+                f"Invalid relation '{raw_relation}'. Must match ^[A-Z0-9][A-Z0-9_:-]{{0,63}}$"
+            )
+        return relation
+
+    @staticmethod
+    def parse_topic_ref(raw: str, label: str = "Target") -> tuple[str, str]:
+        if not raw or ":" not in raw:
+            raise DomainValidationError(f"{label} '{raw}' must be in '<namespace>:<topic>' format")
+        if raw.startswith("proj:"):
+            parts = raw.split(":", 2)
+            if len(parts) < 3:
+                raise DomainValidationError(f"{label} '{raw}' must be in '<namespace>:<topic>' format")
+            ns = f"{parts[0]}:{parts[1]}"
+            topic = parts[2]
+        else:
+            ns, topic = raw.split(":", 1)
+        DomainPolicy.validate_namespace(ns)
+        if not topic or not topic.strip() or TOPIC_DISALLOWED_CONTROL_RE.search(topic):
+            raise DomainValidationError(f"{label} '{raw}' must include a non-empty topic without control characters")
+        return ns, topic
 
     @staticmethod
     def validate_kind(kind: str) -> None:
@@ -1499,13 +1531,20 @@ class SqliteMemoryRepository:
                     if "->" not in link_str:
                         continue
                     rel_part, target_part = link_str.split("->", 1)
-                    rel = rel_part.strip().upper()
                     target_clean = target_part.strip()
-                    if ":" not in target_clean:
+                    try:
+                        rel = DomainPolicy.validate_relation(rel_part)
+                        dst_ns, dst_topic = DomainPolicy.parse_topic_ref(target_clean, label="Link target")
+                    except DomainValidationError:
                         continue
-                    dst_ns, dst_topic = target_clean.split(":", 1)
-                    src_row = conn.execute("SELECT id FROM memories WHERE namespace = ? AND topic = ?", (d.namespace, d.topic)).fetchone()
-                    dst_row = conn.execute("SELECT id FROM memories WHERE namespace = ? AND topic = ?", (dst_ns, dst_topic)).fetchone()
+                    src_row = conn.execute(
+                        "SELECT id FROM memories WHERE namespace = ? AND topic = ? AND deleted_at IS NULL",
+                        (d.namespace, d.topic),
+                    ).fetchone()
+                    dst_row = conn.execute(
+                        "SELECT id FROM memories WHERE namespace = ? AND topic = ? AND deleted_at IS NULL",
+                        (dst_ns, dst_topic),
+                    ).fetchone()
                     if src_row and dst_row:
                         cur = conn.execute(
                             """
@@ -1610,6 +1649,20 @@ class SqliteMemoryRepository:
 
 class MarkdownWikiAdapter:
     @staticmethod
+    def _escape_yaml_scalar(value: str) -> str:
+        return value.replace("\\", "\\\\").replace('"', '\\"')
+
+    @staticmethod
+    def _unquote_yaml_scalar(raw: str) -> str:
+        val = raw.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            inner = val[1:-1]
+            if val[0] == '"':
+                return re.sub(r'\\(["\\])', r"\1", inner)
+            return inner.replace("''", "'").replace("\\'", "'").replace("\\\\", "\\")
+        return val
+
+    @staticmethod
     def _safe_filename(topic: str, used_names: set[str]) -> str:
         slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", topic).strip("_") or "memory"
         candidate = f"{slug}.md"
@@ -1699,7 +1752,7 @@ class MarkdownWikiAdapter:
             if in_links_list:
                 stripped_line = line.strip()
                 if stripped_line.startswith("- "):
-                    link_item = stripped_line[2:].strip().strip("\"'")
+                    link_item = cls._unquote_yaml_scalar(stripped_line[2:])
                     links.append(link_item)
                     continue
                 elif line.startswith((" ", "\t")) and not stripped_line:
@@ -1737,8 +1790,7 @@ class MarkdownWikiAdapter:
                     doc.tags = ", ".join(array_items)
                 continue
 
-            if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-                val = val[1:-1].replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
+            val = cls._unquote_yaml_scalar(val)
 
             if key == "namespace":
                 doc.namespace = val
@@ -1810,14 +1862,17 @@ class MarkdownWikiAdapter:
             else:
                 links_lines = ["links:"]
                 for e in out_edges:
-                    links_lines.append(f'  - "{e.relation} -> {e.namespace}:{e.topic}"')
+                    clean_rel = cls._escape_yaml_scalar(e.relation)
+                    clean_edge_ns = cls._escape_yaml_scalar(e.namespace)
+                    clean_edge_topic = cls._escape_yaml_scalar(e.topic)
+                    links_lines.append(f'  - "{clean_rel} -> {clean_edge_ns}:{clean_edge_topic}"')
                 links_yaml = "\n".join(links_lines)
 
             ttl_yaml = str(rec.ttl_days) if rec.ttl_days is not None else "null"
-            clean_tags = rec.tags.replace("\\", "\\\\").replace('"', '\\"')
-            clean_topic = rec.topic.replace("\\", "\\\\").replace('"', '\\"')
-            clean_ns = rec.namespace.replace("\\", "\\\\").replace('"', '\\"')
-            clean_source = rec.source.replace("\\", "\\\\").replace('"', '\\"')
+            clean_tags = cls._escape_yaml_scalar(rec.tags)
+            clean_topic = cls._escape_yaml_scalar(rec.topic)
+            clean_ns = cls._escape_yaml_scalar(rec.namespace)
+            clean_source = cls._escape_yaml_scalar(rec.source)
 
             frontmatter = (
                 f"---\n"
@@ -2383,15 +2438,9 @@ class MemoryEngineController:
             print(DomainPolicy.make_directory_tsv_row(ns, items))
 
     def cmd_link(self, args: argparse.Namespace) -> None:
-        if ":" not in args.source:
-            raise DomainValidationError(f"Source '{args.source}' must be in '<namespace>:<topic>' format")
-        if ":" not in args.target:
-            raise DomainValidationError(f"Target '{args.target}' must be in '<namespace>:<topic>' format")
-        src_ns, src_topic = args.source.split(":", 1)
-        dst_ns, dst_topic = args.target.split(":", 1)
-        DomainPolicy.validate_namespace(src_ns)
-        DomainPolicy.validate_namespace(dst_ns)
-        relation = args.relation.strip().upper()
+        src_ns, src_topic = DomainPolicy.parse_topic_ref(args.source, label="Source")
+        dst_ns, dst_topic = DomainPolicy.parse_topic_ref(args.target, label="Target")
+        relation = DomainPolicy.validate_relation(args.relation)
         ts = self._clock.now_iso()
         self._repo.link_topics(src_ns, src_topic, relation, dst_ns, dst_topic, ts)
         print(f"[OK] Linked [{src_ns}:{src_topic}] --({relation})--> [{dst_ns}:{dst_topic}]")
@@ -2845,9 +2894,9 @@ def build_parser(controller: MemoryEngineController) -> argparse.ArgumentParser:
     p_stats.set_defaults(func=controller.cmd_stats)
 
     p_link = sub.add_parser("link", help="Link two memories with a semantic relation")
-    p_link.add_argument("source", help="Source memory in <namespace>:<topic> format")
+    p_link.add_argument("source", help="Source memory in <namespace>:<topic> format (<domain>:<topic> or proj:<repo>:<topic>)")
     p_link.add_argument("relation", help="Relation name (e.g. RELATES_TO, DEPENDS_ON, SUPERSEDES)")
-    p_link.add_argument("target", help="Target memory in <namespace>:<topic> format")
+    p_link.add_argument("target", help="Target memory in <namespace>:<topic> format (<domain>:<topic> or proj:<repo>:<topic>)")
     p_link.set_defaults(func=controller.cmd_link)
 
     p_defer = sub.add_parser("defer", help="Defer a prospective task/reminder for a namespace")

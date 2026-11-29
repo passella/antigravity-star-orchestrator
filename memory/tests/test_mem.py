@@ -38,10 +38,35 @@ DEFAULT_CORE_TEMPLATE = mem_engine.DEFAULT_CORE_TEMPLATE
 class TestDomainPolicyUnit(unittest.TestCase):
 
     def test_validate_namespace_exceptions(self):
-        invalid_namespaces = ['', 'Global', 'invalid@namespace', 'proj:', 'proj:bad/slash', 'has space', '-startdash']
+        invalid_namespaces = ['', 'Global', 'invalid@namespace', 'proj', 'proj:', 'proj:bad/slash', 'has space', '-startdash']
         for ns in invalid_namespaces:
             with self.assertRaises(DomainValidationError):
                 DomainPolicy.validate_namespace(ns)
+
+    def test_validate_relation_exceptions_and_boundaries(self):
+        invalid_relations = [
+            '',
+            '   ',
+            '-LEAD',
+            '_LEAD',
+            'RELATES\nNAMESPACE: EVIL',
+            'RELATES\rEVIL',
+            'RELATES\x00EVIL',
+            'RELATES\x1bEVIL',
+            'REL->EVIL',
+            'REL"EVIL',
+            'REL EVIL',
+            'A' * 65,
+        ]
+        for rel in invalid_relations:
+            with self.assertRaises(DomainValidationError, msg=f'Expected relation rejection for {rel!r}'):
+                DomainPolicy.validate_relation(rel)
+
+        self.assertEqual(DomainPolicy.validate_relation('a'), 'A')
+        self.assertEqual(DomainPolicy.validate_relation('relates_to'), 'RELATES_TO')
+        self.assertEqual(DomainPolicy.validate_relation('  depends_on  '), 'DEPENDS_ON')
+        self.assertEqual(DomainPolicy.validate_relation('A:B-C_1'), 'A:B-C_1')
+        self.assertEqual(DomainPolicy.validate_relation('a' * 64), 'A' * 64)
 
     def test_validate_kind_exceptions(self):
         invalid_kinds = ['', 'unknown', 'FACT', 'note', 'task']
@@ -90,6 +115,46 @@ class TestDomainPolicyUnit(unittest.TestCase):
         ok_hdr, hdr_errors = DomainPolicy.check_structural_parity('## H1', '## H2', '## H1')
         self.assertFalse(ok_hdr)
         self.assertTrue(len(hdr_errors) > 0)
+
+    def test_parse_topic_ref_exceptions_and_malformed(self):
+        malformed_refs = [
+            '',
+            'no-colon',
+            ':topic',
+            'ns:',
+            'ns:   ',
+            'proj:',
+            'proj:demo-repo',
+            'proj:demo-repo:',
+            'proj:demo-repo:   ',
+            'proj::topic',
+            'InvalidNs:topic',
+            'proj:bad/slash:topic',
+            ' global:topic',
+            'global:bad\ntopic',
+            'proj:demo-repo:bad\rtopic',
+            'global:bad\x00topic',
+            'global:bad\x1btopic',
+            'global:bad\u2028topic',
+            'proj:demo-repo:bad\ttopic',
+        ]
+        for ref in malformed_refs:
+            with self.assertRaises(DomainValidationError, msg=f'Expected rejection for {ref!r}'):
+                DomainPolicy.parse_topic_ref(ref, label='Test')
+
+    def test_parse_topic_ref_happy_path_and_boundaries(self):
+        valid_cases = [
+            ('global:user-profile', ('global', 'user-profile')),
+            ('backend:api-v2', ('backend', 'api-v2')),
+            ('proj:demo-repo:arch-overview', ('proj:demo-repo', 'arch-overview')),
+            ('proj:my.app_v2-1:runtime-rules', ('proj:my.app_v2-1', 'runtime-rules')),
+            ('backend:ns:subtopic:v1', ('backend', 'ns:subtopic:v1')),
+            ('proj:demo-repo:cve:2026:0001', ('proj:demo-repo', 'cve:2026:0001')),
+            ('global:a', ('global', 'a')),
+            ('proj:x:y', ('proj:x', 'y')),
+        ]
+        for raw, expected in valid_cases:
+            self.assertEqual(DomainPolicy.parse_topic_ref(raw, label='Test'), expected)
 
     def test_happy_path_validation_and_parsing(self):
         valid_namespaces = ['global', 'git', 'default', 'dev-base', 'proj:my-app', 'proj:foo.bar_123']
@@ -332,6 +397,229 @@ class TestControllerAndCliIntegration(unittest.TestCase):
         args_backup.func(args_backup)
         args_gc = parser.parse_args(['gc', '--force', '--json'])
         args_gc.func(args_gc)
+
+
+class TestLinkCompoundNamespaceAndGraphIntegration(unittest.TestCase):
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.test_dir, 'isolated_link_test.db')
+        self.core_path = os.path.join(self.test_dir, 'CORE.md')
+        self.core_template_path = os.path.join(self.test_dir, 'CORE.template.md')
+        self.lock_path = os.path.join(self.test_dir, '.core.lock')
+        self.repo = SqliteMemoryRepository(self.db_path)
+        self.clock = UtcClockAdapter()
+        self.controller = MemoryEngineController(
+            repo=self.repo,
+            clock=self.clock,
+            mem_dir=self.test_dir,
+            db_path=self.db_path,
+            core_path=self.core_path,
+            core_template_path=self.core_template_path,
+            lock_path=self.lock_path,
+        )
+        self.parser = build_parser(self.controller)
+        ts = self.clock.now_iso()
+        self.repo.upsert('proj:demo-repo', 'fact', 'arch-stack', 'Architecture overview', 'arch', None, ts)
+        self.repo.upsert('proj:demo-repo', 'invariant', 'runtime-rules', 'Runtime invariants', 'runtime', None, ts)
+        self.repo.upsert('backend', 'invariant', 'api-invariants', 'API invariants', 'api', None, ts)
+        self.repo.upsert('backend', 'fact', 'topic:with:colons', 'Colon topic content', 'colons', None, ts)
+
+    def tearDown(self):
+        self.repo.close()
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _run_cli(self, argv):
+        args = self.parser.parse_args(argv)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            args.func(args)
+        return buf.getvalue()
+
+    def test_link_exceptions_malformed_and_missing_records(self):
+        malformed_pairs = [
+            ('', 'RELATES_TO', 'backend:api-invariants'),
+            (':topic', 'RELATES_TO', 'backend:api-invariants'),
+            ('backend:', 'RELATES_TO', 'backend:api-invariants'),
+            ('no-colon', 'RELATES_TO', 'backend:api-invariants'),
+            ('proj:demo-repo', 'RELATES_TO', 'backend:api-invariants'),
+            ('proj:demo-repo:', 'RELATES_TO', 'backend:api-invariants'),
+            ('proj:demo-repo:arch-stack', 'RELATES_TO', ''),
+            ('proj:demo-repo:arch-stack', 'RELATES_TO', ':topic'),
+            ('proj:demo-repo:arch-stack', 'RELATES_TO', 'backend:'),
+            ('proj:demo-repo:arch-stack', 'RELATES_TO', 'proj:demo-repo'),
+            ('proj:demo-repo:arch-stack', '   ', 'backend:api-invariants'),
+            ('proj:demo-repo:arch-stack', 'RELATES_TO\nNAMESPACE: EVIL', 'backend:api-invariants'),
+            ('proj:demo-repo:arch-stack', 'REL->EVIL', 'backend:api-invariants'),
+            ('proj:demo-repo:arch-stack', 'REL"EVIL', 'backend:api-invariants'),
+            ('proj:demo-repo:arch-stack', 'REL\x00EVIL', 'backend:api-invariants'),
+            ('proj:demo-repo:bad\ntopic', 'RELATES_TO', 'backend:api-invariants'),
+            ('proj:demo-repo:arch-stack', 'RELATES_TO', 'backend:bad\x1btopic'),
+        ]
+        for src, rel, dst in malformed_pairs:
+            with self.assertRaises(DomainValidationError, msg=f'Expected validation error for {(src, rel, dst)!r}'):
+                self._run_cli(['link', src, rel, dst])
+
+        with self.assertRaises(ResourceNotFoundError):
+            self._run_cli(['link', 'proj:demo-repo:missing-src', 'RELATES_TO', 'backend:api-invariants'])
+        with self.assertRaises(ResourceNotFoundError):
+            self._run_cli(['link', 'proj:demo-repo:arch-stack', 'RELATES_TO', 'backend:missing-dst'])
+
+    def test_link_idempotency_and_cross_namespace_traversal(self):
+        out1 = self._run_cli(['link', 'proj:demo-repo:arch-stack', 'relates_to', 'backend:api-invariants'])
+        self.assertIn('[OK] Linked [proj:demo-repo:arch-stack] --(RELATES_TO)--> [backend:api-invariants]', out1)
+        out2 = self._run_cli(['link', 'proj:demo-repo:arch-stack', 'RELATES_TO', 'backend:api-invariants'])
+        self.assertIn('[OK] Linked [proj:demo-repo:arch-stack] --(RELATES_TO)--> [backend:api-invariants]', out2)
+        self._run_cli(['link', 'proj:demo-repo:arch-stack', 'DEPENDS_ON', 'backend:api-invariants'])
+        self._run_cli(['link', 'backend:topic:with:colons', 'RELATES_TO', 'proj:demo-repo:runtime-rules'])
+        self._run_cli(['link', 'proj:demo-repo:runtime-rules', 'DEPENDS_ON', 'proj:demo-repo:arch-stack'])
+
+        src_payload = json.loads(self._run_cli(['get', 'proj:demo-repo', 'arch-stack', '--json']))
+        self.assertEqual(
+            src_payload['links'],
+            [
+                {'relation': 'DEPENDS_ON', 'namespace': 'backend', 'topic': 'api-invariants', 'direction': 'out'},
+                {'relation': 'RELATES_TO', 'namespace': 'backend', 'topic': 'api-invariants', 'direction': 'out'},
+                {'relation': 'DEPENDS_ON', 'namespace': 'proj:demo-repo', 'topic': 'runtime-rules', 'direction': 'in'},
+            ],
+        )
+
+        dst_payload = json.loads(self._run_cli(['get', 'backend', 'api-invariants', '--json']))
+        self.assertEqual(
+            dst_payload['links'],
+            [
+                {'relation': 'DEPENDS_ON', 'namespace': 'proj:demo-repo', 'topic': 'arch-stack', 'direction': 'in'},
+                {'relation': 'RELATES_TO', 'namespace': 'proj:demo-repo', 'topic': 'arch-stack', 'direction': 'in'},
+            ],
+        )
+
+        rt_text = self._run_cli(['get', 'proj:demo-repo', 'runtime-rules'])
+        self.assertIn('--(DEPENDS_ON)--> [proj:demo-repo:arch-stack]', rt_text)
+        self.assertIn('<--(RELATES_TO)-- [backend:topic:with:colons]', rt_text)
+
+    def test_wiki_export_import_preserves_compound_and_colon_links(self):
+        self._run_cli(['link', 'proj:demo-repo:arch-stack', 'RELATES_TO', 'backend:topic:with:colons'])
+        self._run_cli(['link', 'backend:api-invariants', 'DEPENDS_ON', 'proj:demo-repo:runtime-rules'])
+        wiki_dir = os.path.join(self.test_dir, 'wiki')
+        export_out = self._run_cli(['export-md', wiki_dir])
+        self.assertIn('Exported 4 active memories', export_out)
+
+        reimported_db = os.path.join(self.test_dir, 'reimported.db')
+        reimported_repo = SqliteMemoryRepository(reimported_db)
+        self.addCleanup(reimported_repo.close)
+        reimported_ctrl = MemoryEngineController(
+            repo=reimported_repo,
+            clock=self.clock,
+            mem_dir=self.test_dir,
+            db_path=reimported_db,
+            core_path=self.core_path,
+            core_template_path=self.core_template_path,
+            lock_path=self.lock_path,
+        )
+        reimported_parser = build_parser(reimported_ctrl)
+        import_args = reimported_parser.parse_args(['import-md', wiki_dir])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            import_args.func(import_args)
+        self.assertIn('Imported 4 memories', buf.getvalue())
+        self.assertIn('Restored 2 semantic links', buf.getvalue())
+
+        _, edges_arch = reimported_repo.get_by_topic('proj:demo-repo', 'arch-stack', increment_hit=False)
+        self.assertEqual([(e.relation, e.namespace, e.topic, e.direction) for e in edges_arch], [('RELATES_TO', 'backend', 'topic:with:colons', 'out')])
+        _, edges_rt = reimported_repo.get_by_topic('proj:demo-repo', 'runtime-rules', increment_hit=False)
+        self.assertEqual([(e.relation, e.namespace, e.topic, e.direction) for e in edges_rt], [('DEPENDS_ON', 'backend', 'api-invariants', 'in')])
+
+    def test_wiki_export_import_preserves_quotes_escapes_and_skips_bad_links(self):
+        ts = self.clock.now_iso()
+        special_topics = ["dst'", 'dst"', 'dst\\', '"quoted"', "both\\'end\\"]
+        for t in special_topics:
+            self.repo.upsert('proj:demo-repo', 'fact', t, f'Content for {t}', 'quotes', None, ts)
+            self._run_cli(['link', 'backend:api-invariants', 'RELATES_TO', f'proj:demo-repo:{t}'])
+
+        wiki_dir = os.path.join(self.test_dir, 'wiki_quotes')
+        self._run_cli(['export-md', wiki_dir])
+
+        bad_md = os.path.join(wiki_dir, 'backend', 'bad_links.md')
+        with open(bad_md, 'w', encoding='utf-8') as f:
+            f.write(
+                '---\n'
+                'namespace: "backend"\n'
+                'topic: "bad-link-holder"\n'
+                'kind: "fact"\n'
+                'links:\n'
+                '  - "BAD REL -> proj:demo-repo:arch-stack"\n'
+                '  - "REL->EVIL -> proj:demo-repo:arch-stack"\n'
+                '  - "RELATES_TO -> proj:demo-repo"\n'
+                '---\n\n'
+                '# bad-link-holder\n\nBody\n'
+            )
+
+        reimported_db = os.path.join(self.test_dir, 'reimported_quotes.db')
+        reimported_repo = SqliteMemoryRepository(reimported_db)
+        self.addCleanup(reimported_repo.close)
+        reimported_ctrl = MemoryEngineController(
+            repo=reimported_repo,
+            clock=self.clock,
+            mem_dir=self.test_dir,
+            db_path=reimported_db,
+            core_path=self.core_path,
+            core_template_path=self.core_template_path,
+            lock_path=self.lock_path,
+        )
+        reimported_parser = build_parser(reimported_ctrl)
+        import_args = reimported_parser.parse_args(['import-md', wiki_dir])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            import_args.func(import_args)
+        self.assertIn(f'Restored {len(special_topics)} semantic links', buf.getvalue())
+
+        _, edges_api = reimported_repo.get_by_topic('backend', 'api-invariants', increment_hit=False)
+        restored_targets = {e.topic for e in edges_api if e.direction == 'out'}
+        self.assertEqual(restored_targets, set(special_topics))
+
+        _, bad_edges = reimported_repo.get_by_topic('backend', 'bad-link-holder', increment_hit=False)
+        self.assertEqual(bad_edges, [])
+
+    def test_bulk_import_ignores_links_to_soft_deleted_records(self):
+        ts = self.clock.now_iso()
+        self.repo.upsert('proj:demo-repo', 'fact', 'deleted-target', 'To be soft deleted', 'soft', None, ts)
+        deleted = self.repo.delete_record('proj:demo-repo', 'deleted-target', hard=False, ts=ts)
+        self.assertTrue(deleted)
+
+        wiki_dir = os.path.join(self.test_dir, 'wiki_softdel')
+        os.makedirs(os.path.join(wiki_dir, 'backend'), exist_ok=True)
+        with open(os.path.join(wiki_dir, 'backend', 'linker.md'), 'w', encoding='utf-8') as f:
+            f.write(
+                '---\n'
+                'namespace: "backend"\n'
+                'topic: "api-invariants"\n'
+                'kind: "invariant"\n'
+                'links:\n'
+                '  - "RELATES_TO -> proj:demo-repo:deleted-target"\n'
+                '---\n\n'
+                '# api-invariants\n\nUpdated body\n'
+            )
+
+        import_out = self._run_cli(['import-md', wiki_dir])
+        self.assertIn('Imported 1 memories', import_out)
+        self.assertIn('Restored 0 semantic links', import_out)
+
+        self.repo.restore_record('proj:demo-repo', 'deleted-target', ts)
+        _, edges = self.repo.get_by_topic('proj:demo-repo', 'deleted-target', increment_hit=False)
+        self.assertEqual(edges, [])
+
+    def test_cli_subprocess_with_isolated_env_db(self):
+        env = os.environ.copy()
+        env['ANTIGRAVITY_DB_PATH'] = self.db_path
+        proc = subprocess.run(
+            [sys.executable, MEM_PATH, 'link', 'proj:demo-repo:arch-stack', 'RELATES_TO', 'backend:api-invariants'],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('[OK] Linked [proj:demo-repo:arch-stack] --(RELATES_TO)--> [backend:api-invariants]', proc.stdout)
 
 class TestDirectoryTsvRegistry(unittest.TestCase):
 
